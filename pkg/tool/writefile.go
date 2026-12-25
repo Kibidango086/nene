@@ -3,24 +3,27 @@ package tool
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
+
+	"github.com/nene-agent/nene/pkg/vfs"
 )
 
 type WriteFileTool struct {
 	parameters json.RawMessage
+	fs         *vfs.FS
+	workDir    string
 }
 
-func NewWriteFileTool() *WriteFileTool {
-	params := map[string]interface{}{
+func NewWriteFileTool(fs *vfs.FS, workDir string) *WriteFileTool {
+	params := map[string]any{
 		"type": "object",
-		"properties": map[string]interface{}{
-			"path": map[string]interface{}{
+		"properties": map[string]any{
+			"path": map[string]any{
 				"type":        "string",
-				"description": "The path to the file to write",
+				"description": "The path to the file to write (absolute or relative to /workspace)",
 			},
-			"content": map[string]interface{}{
+			"content": map[string]any{
 				"type":        "string",
 				"description": "The content to write to the file",
 			},
@@ -28,11 +31,13 @@ func NewWriteFileTool() *WriteFileTool {
 		"required": []string{"path", "content"},
 	}
 	paramsJSON, _ := json.Marshal(params)
-	return &WriteFileTool{parameters: paramsJSON}
+	return &WriteFileTool{parameters: paramsJSON, fs: fs, workDir: workDir}
 }
 
-func (t *WriteFileTool) Name() string                { return "write_file" }
-func (t *WriteFileTool) Description() string         { return "Write content to a file" }
+func (t *WriteFileTool) Name() string { return "write_file" }
+func (t *WriteFileTool) Description() string {
+	return "Write content to a file in the OS virtual filesystem"
+}
 func (t *WriteFileTool) Parameters() json.RawMessage { return t.parameters }
 
 type writeFileArgs struct {
@@ -57,20 +62,15 @@ func (t *WriteFileTool) Execute(ctx context.Context, args json.RawMessage) (Resu
 	if err := json.Unmarshal(args, &a); err != nil {
 		return ErrorResult("invalid arguments: " + err.Error()), nil
 	}
-
-	path := filepath.Clean(a.Path)
-	if strings.Contains(path, "..") {
-		return ErrorResult("path traversal not allowed"), nil
+	if t.fs == nil {
+		return ErrorResult("filesystem is not configured"), nil
 	}
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return ErrorResult("failed to create directory: " + err.Error()), nil
+	p := a.Path
+	if !strings.HasPrefix(p, "/") {
+		p = path.Join(t.workDir, p)
 	}
-
-	if err := os.WriteFile(path, []byte(a.Content), 0644); err != nil {
+	if err := t.fs.WriteString(p, a.Content); err != nil {
 		return ErrorResult("failed to write file: " + err.Error()), nil
 	}
-
-	return OkResult("File written successfully: " + path), nil
+	return OkResult("File written successfully: " + p), nil
 }

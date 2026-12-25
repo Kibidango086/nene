@@ -1,7 +1,11 @@
-nene
-config.json
+# build outputs
+/web/out/
+/web/.next/
+/web/dist/
+/.vercel/
+/web/node_modules/
+/web/.vite/
 *.exe
-*.exe~
 *.dll
 *.so
 *.dylib
@@ -9,3 +13,5 @@ config.json
 *.out
 go.work
 go.work.sum
+
+*.tsbuildinfo

@@ -41,6 +41,9 @@ func (sm *SubagentManager) RunSync(ctx context.Context, task, label string) Suba
 Complete the task independently and report a clear, concise result.
 You have access to tools - use them as needed.
 After completing the task, provide a summary of what was done.`
+	if sm.systemPrompt != "" {
+		systemPrompt = sm.systemPrompt + "\n\n" + systemPrompt
+	}
 
 	messages := []model.Message{
 		{Role: "system", Content: systemPrompt},
@@ -77,6 +80,13 @@ After completing the task, provide a summary of what was done.`
 		var finishReason model.FinishReason
 
 		for event := range stream {
+			if event.Err != nil {
+				return SubagentResult{
+					Label:   label,
+					Content: fmt.Sprintf("Error: %v", event.Err),
+					IsError: true,
+				}
+			}
 			if event.Delta != "" {
 				assistantMsg.WriteString(event.Delta)
 			}

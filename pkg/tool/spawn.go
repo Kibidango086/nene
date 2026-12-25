@@ -122,13 +122,13 @@ func (t *SpawnTool) Execute(ctx context.Context, args json.RawMessage) (Result, 
 
 	for _, r := range results {
 		if r.IsError {
-			summary.WriteString(fmt.Sprintf("❌ %s: %s\n", r.Label, r.Content))
+			summary.WriteString(fmt.Sprintf("%s: %s\n", r.Label, r.Content))
 		} else {
 			preview := r.Content
 			if len(preview) > 300 {
 				preview = preview[:300] + "..."
 			}
-			summary.WriteString(fmt.Sprintf("✅ %s (iterations: %d):\n%s\n\n", r.Label, r.Iteration, preview))
+			summary.WriteString(fmt.Sprintf("%s (iterations: %d):\n%s\n\n", r.Label, r.Iteration, preview))
 		}
 	}
 

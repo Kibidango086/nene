@@ -1,22 +1,33 @@
 package anthropic
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/nene-agent/nene/pkg/model"
+	"github.com/nene-agent/nene/pkg/netbridge"
+)
+
+const (
+	defaultBaseURL   = "https://api.anthropic.com/v1"
+	anthropicVersion = "2023-06-01"
+	defaultMaxTokens = 8192
 )
 
 type Config struct {
-	APIKey  string
-	BaseURL string
-	Model   string
+	APIKey    string
+	BaseURL   string
+	Model     string
+	Timeout   time.Duration
+	MaxTokens int
 }
 
 type Provider struct {
@@ -26,32 +37,27 @@ type Provider struct {
 
 func NewProvider(config Config) *Provider {
 	if config.BaseURL == "" {
-		config.BaseURL = "https://api.anthropic.com/v1"
+		config.BaseURL = defaultBaseURL
+	}
+	config.BaseURL = strings.TrimSuffix(config.BaseURL, "/")
+	if config.Timeout <= 0 {
+		config.Timeout = 120 * time.Second
+	}
+	if config.MaxTokens <= 0 {
+		config.MaxTokens = defaultMaxTokens
 	}
 	return &Provider{
 		config: config,
-		client: &http.Client{},
+		client: netbridge.NewClient(config.Timeout),
 	}
 }
 
-type anthropicRequest struct {
-	Model     string          `json:"model"`
-	MaxTokens int             `json:"max_tokens"`
-	Messages  []anthropicMsg  `json:"messages"`
-	System    string          `json:"system,omitempty"`
-	Tools     []anthropicTool `json:"tools,omitempty"`
-	Stream    bool            `json:"stream"`
+type anthropicMessage struct {
+	Role    string           `json:"role"`
+	Content []anthropicBlock `json:"content"`
 }
 
-type anthropicMsg struct {
-	Role    string      `json:"role"`
-	Content interface{} `json:"content"`
-}
-
-type anthropicContent struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
-}
+type anthropicBlock map[string]any
 
 type anthropicTool struct {
 	Name        string          `json:"name"`
@@ -59,114 +65,214 @@ type anthropicTool struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
-type anthropicResponse struct {
-	ID           string             `json:"id"`
-	Type         string             `json:"type"`
-	Role         string             `json:"role"`
-	Content      []anthropicContent `json:"content"`
-	Model        string             `json:"model"`
-	StopReason   string             `json:"stop_reason"`
-	StopSequence string             `json:"stop_sequence"`
-	Usage        struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+type anthropicRequest struct {
+	Model     string             `json:"model"`
+	MaxTokens int                `json:"max_tokens"`
+	Messages  []anthropicMessage `json:"messages"`
+	System    string             `json:"system,omitempty"`
+	Tools     []anthropicTool    `json:"tools,omitempty"`
+	Stream    bool               `json:"stream,omitempty"`
 }
 
-type anthropicStreamEvent struct {
-	Type         string             `json:"type"`
-	Index        int                `json:"index"`
-	Delta        *anthropicDelta    `json:"delta,omitempty"`
-	ContentBlock *anthropicContent  `json:"content_block,omitempty"`
-	Message      *anthropicResponse `json:"message,omitempty"`
+func parseDataURL(raw string) (mediaType, data string, ok bool) {
+	if !strings.HasPrefix(raw, "data:") {
+		return "", "", false
+	}
+	comma := strings.Index(raw, ",")
+	if comma < 0 {
+		return "", "", false
+	}
+	meta := raw[5:comma]
+	payload := raw[comma+1:]
+	parts := strings.Split(meta, ";")
+	mediaType = parts[0]
+	isBase64 := false
+	for _, p := range parts[1:] {
+		if strings.EqualFold(p, "base64") {
+			isBase64 = true
+		}
+	}
+	if mediaType == "" || !isBase64 || payload == "" {
+		return "", "", false
+	}
+	switch strings.ToLower(mediaType) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return mediaType, payload, true
+	}
+	return "", "", false
 }
 
-type anthropicDelta struct {
-	Type        string `json:"type"`
-	Text        string `json:"text,omitempty"`
-	StopReason  string `json:"stop_reason,omitempty"`
-	PartialJSON string `json:"partial_json,omitempty"`
-}
-
-func convertToAnthropicRequest(req *model.Request) *anthropicRequest {
+func convertToAnthropicRequest(req *model.Request, defaultMaxTokens int, stream bool) *anthropicRequest {
 	ar := &anthropicRequest{
 		Model:     req.Model,
-		MaxTokens: 4096,
-		Messages:  make([]anthropicMsg, 0),
-		Stream:    req.Stream,
+		MaxTokens: defaultMaxTokens,
+		Stream:    stream,
+	}
+	if req.MaxTokens > 0 {
+		ar.MaxTokens = req.MaxTokens
+	}
+
+	var systemParts []string
+	appendMessage := func(role string, blocks []anthropicBlock) {
+		if len(blocks) == 0 {
+			return
+		}
+		if n := len(ar.Messages); n > 0 && ar.Messages[n-1].Role == role {
+			ar.Messages[n-1].Content = append(ar.Messages[n-1].Content, blocks...)
+			return
+		}
+		ar.Messages = append(ar.Messages, anthropicMessage{Role: role, Content: blocks})
 	}
 
 	for _, msg := range req.Messages {
 		switch msg.Role {
 		case "system":
-			ar.System = msg.Content
+			if msg.Content != "" {
+				systemParts = append(systemParts, msg.Content)
+			}
 		case "user":
-			ar.Messages = append(ar.Messages, anthropicMsg{
-				Role:    "user",
-				Content: []anthropicContent{{Type: "text", Text: msg.Content}},
-			})
+			var blocks []anthropicBlock
+			for _, img := range msg.Images {
+				mimeType, data, ok := parseDataURL(img)
+				if !ok {
+					continue
+				}
+				blocks = append(blocks, anthropicBlock{
+					"type": "image",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": mimeType,
+						"data":       data,
+					},
+				})
+			}
+			if msg.Content != "" || len(blocks) == 0 {
+				blocks = append(blocks, anthropicBlock{"type": "text", "text": msg.Content})
+			}
+			appendMessage("user", blocks)
 		case "assistant":
-			ar.Messages = append(ar.Messages, anthropicMsg{
-				Role:    "assistant",
-				Content: []anthropicContent{{Type: "text", Text: msg.Content}},
-			})
+			var blocks []anthropicBlock
+			if msg.Content != "" {
+				blocks = append(blocks, anthropicBlock{"type": "text", "text": msg.Content})
+			}
+			for _, tc := range msg.ToolCalls {
+				var input any = map[string]any{}
+				if strings.TrimSpace(tc.Function.Arguments) != "" {
+					var parsed any
+					if err := json.Unmarshal([]byte(tc.Function.Arguments), &parsed); err == nil && parsed != nil {
+						input = parsed
+					}
+				}
+				blocks = append(blocks, anthropicBlock{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Function.Name,
+					"input": input,
+				})
+			}
+			if len(blocks) == 0 {
+				blocks = append(blocks, anthropicBlock{"type": "text", "text": ""})
+			}
+			appendMessage("assistant", blocks)
 		case "tool":
-			ar.Messages = append(ar.Messages, anthropicMsg{
-				Role: "user",
-				Content: []anthropicContent{{
-					Type: "tool_result",
-					Text: msg.Content,
-				}},
-			})
+			block := anthropicBlock{
+				"type":        "tool_result",
+				"tool_use_id": msg.ToolCallID,
+				"content":     msg.Content,
+			}
+			if strings.HasPrefix(msg.Content, "Error: ") {
+				block["is_error"] = true
+			}
+			appendMessage("user", []anthropicBlock{block})
 		}
 	}
+	ar.System = strings.Join(systemParts, "\n\n")
 
 	for _, tool := range req.Tools {
+		schema := tool.Function.Parameters
+		if len(bytes.TrimSpace(schema)) == 0 || !json.Valid(schema) {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
 		ar.Tools = append(ar.Tools, anthropicTool{
 			Name:        tool.Function.Name,
 			Description: tool.Function.Description,
-			InputSchema: tool.Function.Parameters,
+			InputSchema: schema,
 		})
 	}
 
 	return ar
 }
 
-func (p *Provider) Send(ctx context.Context, req *model.Request) (*model.Response, error) {
-	ar := convertToAnthropicRequest(req)
-	ar.Stream = false
-
+func (p *Provider) do(ctx context.Context, req *model.Request, stream bool) (*http.Response, error) {
+	ar := convertToAnthropicRequest(req, p.config.MaxTokens, stream)
 	body, err := json.Marshal(ar)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.config.BaseURL+"/messages", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.config.BaseURL+"/messages", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
-
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", p.config.APIKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	httpReq.Header.Set("anthropic-version", anthropicVersion)
+	if p.config.APIKey != "" {
+		httpReq.Header.Set("x-api-key", p.config.APIKey)
+	}
+	if stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+	}
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(bodyBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
+	return resp, nil
+}
 
-	var aResp anthropicResponse
-	if err := json.NewDecoder(resp.Body).Decode(&aResp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+type anthropicResponse struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Role    string `json:"role"`
+	Model   string `json:"model"`
+	Content []struct {
+		Type  string          `json:"type"`
+		Text  string          `json:"text"`
+		ID    string          `json:"id"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
+	} `json:"content"`
+	StopReason string `json:"stop_reason"`
+	Usage      struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+func mapStopReason(stopReason string, hasToolCalls bool) model.FinishReason {
+	switch stopReason {
+	case "tool_use":
+		return model.FinishReasonToolCalls
+	case "max_tokens":
+		return model.FinishReasonLength
+	case "refusal":
+		return model.FinishReasonContentFilter
+	case "end_turn", "stop_sequence", "pause_turn", "":
+		if hasToolCalls {
+			return model.FinishReasonToolCalls
+		}
+		return model.FinishReasonStop
+	default:
+		if hasToolCalls {
+			return model.FinishReasonToolCalls
+		}
+		return model.FinishReason(stopReason)
 	}
-
-	return convertToModelResponse(&aResp), nil
 }
 
 func convertToModelResponse(aResp *anthropicResponse) *model.Response {
@@ -181,110 +287,229 @@ func convertToModelResponse(aResp *anthropicResponse) *model.Response {
 		},
 	}
 
-	var content string
-	for _, c := range aResp.Content {
-		if c.Type == "text" {
-			content += c.Text
+	var content strings.Builder
+	var toolCalls []model.ToolCall
+	for _, block := range aResp.Content {
+		switch block.Type {
+		case "text":
+			content.WriteString(block.Text)
+		case "tool_use":
+			args := strings.TrimSpace(string(block.Input))
+			if args == "" || args == "null" {
+				args = "{}"
+			}
+			toolCalls = append(toolCalls, model.ToolCall{
+				ID:   block.ID,
+				Type: "function",
+				Function: model.FunctionCall{
+					Name:      block.Name,
+					Arguments: args,
+				},
+			})
 		}
-	}
-
-	finishReason := "stop"
-	if aResp.StopReason == "tool_use" {
-		finishReason = "tool_calls"
 	}
 
 	resp.Choices[0] = model.Choice{
 		Message: model.Message{
-			Role:    "assistant",
-			Content: content,
+			Role:      "assistant",
+			Content:   content.String(),
+			ToolCalls: toolCalls,
 		},
-		FinishReason: finishReason,
+		FinishReason: string(mapStopReason(aResp.StopReason, len(toolCalls) > 0)),
 	}
-
 	return resp
 }
 
+func (p *Provider) Send(ctx context.Context, req *model.Request) (*model.Response, error) {
+	resp, err := p.do(ctx, req, false)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var aResp anthropicResponse
+	if err := json.NewDecoder(resp.Body).Decode(&aResp); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return convertToModelResponse(&aResp), nil
+}
+
 func (p *Provider) SendStream(ctx context.Context, req *model.Request) (<-chan *model.ResponseEvent, error) {
-	ar := convertToAnthropicRequest(req)
-	ar.Stream = true
-
-	body, err := json.Marshal(ar)
+	resp, err := p.do(ctx, req, true)
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+		return nil, err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.config.BaseURL+"/messages", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", p.config.APIKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	httpReq.Header.Set("Accept", "text/event-stream")
-
-	resp, err := p.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("send request: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(bodyBytes))
-	}
-
 	ch := make(chan *model.ResponseEvent, 100)
-	go p.readStream(resp.Body, ch)
-
+	go p.readStream(ctx, resp.Body, ch)
 	return ch, nil
 }
 
-func (p *Provider) readStream(body io.ReadCloser, ch chan<- *model.ResponseEvent) {
+type anthropicStreamEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message *struct {
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+	ContentBlock *struct {
+		Type  string          `json:"type"`
+		ID    string          `json:"id"`
+		Name  string          `json:"name"`
+		Text  string          `json:"text"`
+		Input json.RawMessage `json:"input"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type streamToolBlock struct {
+	id        string
+	name      string
+	startJSON string
+	args      strings.Builder
+}
+
+func (p *Provider) readStream(ctx context.Context, body io.ReadCloser, ch chan<- *model.ResponseEvent) {
 	defer body.Close()
 	defer close(ch)
 
-	reader := bufio.NewReader(body)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err != io.EOF {
-				ch <- &model.ResponseEvent{FinishReason: model.FinishReasonStop}
+	emit := func(ev *model.ResponseEvent) bool {
+		select {
+		case ch <- ev:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	blocks := make(map[int]*streamToolBlock)
+	stopReason := ""
+	finished := false
+
+	flushTools := func() bool {
+		indices := make([]int, 0, len(blocks))
+		for i := range blocks {
+			indices = append(indices, i)
+		}
+		sort.Ints(indices)
+		for _, i := range indices {
+			b := blocks[i]
+			args := b.args.String()
+			if strings.TrimSpace(args) == "" {
+				args = b.startJSON
 			}
-			return
+			if strings.TrimSpace(args) == "" || args == "null" {
+				args = "{}"
+			}
+			id := b.id
+			if id == "" {
+				id = fmt.Sprintf("toolu_%d", i)
+			}
+			tc := model.ToolCall{
+				ID:   id,
+				Type: "function",
+				Function: model.FunctionCall{
+					Name:      b.name,
+					Arguments: args,
+				},
+			}
+			if !emit(&model.ResponseEvent{ToolCall: &tc}) {
+				return false
+			}
 		}
+		blocks = make(map[int]*streamToolBlock)
+		return true
+	}
 
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data: ") {
-			continue
+	finish := func() bool {
+		if finished {
+			return true
 		}
-
-		line = strings.TrimPrefix(line, "data: ")
-		if line == "" {
-			continue
+		finished = true
+		hasTools := len(blocks) > 0
+		if !flushTools() {
+			return false
 		}
+		return emit(&model.ResponseEvent{FinishReason: mapStopReason(stopReason, hasTools)})
+	}
 
+	err := model.ParseSSE(body, func(ev model.SSEEvent) bool {
+		data := strings.TrimSpace(ev.Data)
+		if data == "" {
+			return true
+		}
 		var event anthropicStreamEvent
-		if err := json.Unmarshal([]byte(line), &event); err != nil {
-			continue
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			return true
 		}
-
 		switch event.Type {
-		case "content_block_delta":
-			if event.Delta != nil && event.Delta.Text != "" {
-				ch <- &model.ResponseEvent{
-					Delta: event.Delta.Text,
+		case "content_block_start":
+			if event.ContentBlock == nil {
+				return true
+			}
+			switch event.ContentBlock.Type {
+			case "text":
+				if event.ContentBlock.Text != "" {
+					return emit(&model.ResponseEvent{Delta: event.ContentBlock.Text})
 				}
+			case "tool_use":
+				b := &streamToolBlock{
+					id:   event.ContentBlock.ID,
+					name: event.ContentBlock.Name,
+				}
+				if raw := strings.TrimSpace(string(event.ContentBlock.Input)); raw != "" && raw != "{}" && raw != "null" {
+					b.startJSON = raw
+				}
+				blocks[event.Index] = b
 			}
-		case "content_block_stop":
-			// Content block finished
-		case "message_stop":
-			ch <- &model.ResponseEvent{FinishReason: model.FinishReasonStop}
-			return
+		case "content_block_delta":
+			if event.Delta == nil {
+				return true
+			}
+			switch event.Delta.Type {
+			case "text_delta":
+				if event.Delta.Text != "" {
+					return emit(&model.ResponseEvent{Delta: event.Delta.Text})
+				}
+			case "input_json_delta":
+				b := blocks[event.Index]
+				if b == nil {
+					b = &streamToolBlock{}
+					blocks[event.Index] = b
+				}
+				b.args.WriteString(event.Delta.PartialJSON)
+			}
 		case "message_delta":
-			if event.Delta != nil && event.Delta.StopReason == "tool_use" {
-				ch <- &model.ResponseEvent{FinishReason: model.FinishReasonToolCalls}
+			if event.Delta != nil && event.Delta.StopReason != "" {
+				stopReason = event.Delta.StopReason
 			}
+		case "message_stop":
+			return finish()
+		case "error":
+			msg := "anthropic stream error"
+			if event.Error != nil && event.Error.Message != "" {
+				msg = event.Error.Message
+			}
+			emit(&model.ResponseEvent{Err: errors.New(msg)})
+			return false
 		}
+		return true
+	})
+	if err != nil {
+		emit(&model.ResponseEvent{Err: err})
+		return
+	}
+	if !finished {
+		finish()
 	}
 }
