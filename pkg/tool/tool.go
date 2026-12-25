@@ -69,8 +69,31 @@ type ContextualTool interface {
 	SetContext(channel, chatID string)
 }
 
+// ToolContext is the per-call context passed to tools that need to know
+// where the call came from (chat, session, user).
+type ToolContext struct {
+	Channel   string
+	ChatID    string
+	SessionID string
+	UserID    string
+	Username  string
+}
+
+// ToolContextAware is an optional interface for tools that need the full
+// per-call context.
+type ToolContextAware interface {
+	SetToolContext(tc ToolContext)
+}
+
+// SessionAware is an optional interface for tools that need the current
+// session key (for example the long-term memory tools).
+type SessionAware interface {
+	SetSessionID(sessionID string)
+}
+
 type Manager struct {
-	tools map[string]Tool
+	tools    map[string]Tool
+	sanitize func(toolName string, res Result) Result
 }
 
 func NewManager() *Manager {
@@ -81,6 +104,12 @@ func NewManager() *Manager {
 
 func (m *Manager) Register(tool Tool) {
 	m.tools[tool.Name()] = tool
+}
+
+// SetSanitizer installs a post-processor for every tool result (output
+// normalization, secret redaction, clipping/archiving).
+func (m *Manager) SetSanitizer(fn func(toolName string, res Result) Result) {
+	m.sanitize = fn
 }
 
 func (m *Manager) Get(name string) (Tool, bool) {
@@ -101,20 +130,37 @@ func (m *Manager) Definitions() []model.Tool {
 }
 
 func (m *Manager) ExecuteWithContext(ctx context.Context, name string, args json.RawMessage, channel, chatID string) (Result, error) {
+	return m.ExecuteWithToolContext(ctx, name, args, ToolContext{Channel: channel, ChatID: chatID})
+}
+
+func (m *Manager) ExecuteWithSession(ctx context.Context, name string, args json.RawMessage, channel, chatID, sessionID string) (Result, error) {
+	return m.ExecuteWithToolContext(ctx, name, args, ToolContext{Channel: channel, ChatID: chatID, SessionID: sessionID})
+}
+
+func (m *Manager) ExecuteWithToolContext(ctx context.Context, name string, args json.RawMessage, tc ToolContext) (Result, error) {
 	tool, ok := m.Get(name)
 	if !ok {
 		return ErrorResult("unknown tool: " + name), nil
 	}
 
-	if contextualTool, ok := tool.(ContextualTool); ok && channel != "" && chatID != "" {
-		contextualTool.SetContext(channel, chatID)
+	if ct, ok := tool.(ToolContextAware); ok {
+		ct.SetToolContext(tc)
+	} else if contextualTool, ok := tool.(ContextualTool); ok {
+		contextualTool.SetContext(tc.Channel, tc.ChatID)
+	}
+	if sessionTool, ok := tool.(SessionAware); ok {
+		sessionTool.SetSessionID(tc.SessionID)
 	}
 
-	return tool.Execute(ctx, args)
+	res, err := tool.Execute(ctx, args)
+	if err == nil && m.sanitize != nil {
+		res = m.sanitize(tool.Name(), res)
+	}
+	return res, err
 }
 
 func (m *Manager) Execute(ctx context.Context, name string, args json.RawMessage) (Result, error) {
-	return m.ExecuteWithContext(ctx, name, args, "", "")
+	return m.ExecuteWithSession(ctx, name, args, "", "", "")
 }
 
 func (m *Manager) MakeApproval(name string, args json.RawMessage) (*Approval, error) {

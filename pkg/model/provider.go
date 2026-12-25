@@ -9,14 +9,17 @@ import (
 type FinishReason string
 
 const (
-	FinishReasonStop      FinishReason = "stop"
-	FinishReasonToolCalls FinishReason = "tool_calls"
+	FinishReasonStop          FinishReason = "stop"
+	FinishReasonToolCalls     FinishReason = "tool_calls"
+	FinishReasonLength        FinishReason = "length"
+	FinishReasonContentFilter FinishReason = "content_filter"
 )
 
 type ResponseEvent struct {
 	Delta        string
 	ToolCall     *ToolCall
 	FinishReason FinishReason
+	Err          error
 }
 
 type Provider interface {

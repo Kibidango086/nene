@@ -1,0 +1,193 @@
+@import "tailwindcss";
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: light;
+  --background: #f4f4f6;
+  --foreground: #1c1c21;
+  --card: #ffffff;
+  --card-foreground: #1c1c21;
+  --popover: #ffffff;
+  --popover-foreground: #1c1c21;
+  --primary: #45474e;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f1f4;
+  --secondary-foreground: #4b4b53;
+  --muted: #f1f1f4;
+  --muted-foreground: #85858d;
+  --accent: #e9e9ee;
+  --accent-foreground: #1c1c21;
+  --destructive: #d64545;
+  --destructive-foreground: #ffffff;
+  --border: #e3e3e8;
+  --input: #e3e3e8;
+  --ring: #45474e;
+  --sidebar: #f4f4f6;
+  --sidebar-foreground: #4b4b53;
+  --sidebar-accent: #ffffff;
+  --sidebar-accent-foreground: #1c1c21;
+  --sidebar-border: #e3e3e8;
+  --canvas: #ffffff;
+  --chat-user-bg: #f1f1f4;
+  --chat-user-fg: #1c1c21;
+  --code-block-bg: #f9f9fb;
+  --code-block-edge: #ececf0;
+  --composer-bg: #ffffff;
+  --radius: 10px;
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-serif: ui-serif, "New York", "Iowan Old Style", "Palatino Linotype", "Noto Serif CJK SC", "Noto Serif SC", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #1a1a1e;
+  --foreground: #ededf1;
+  --card: #232327;
+  --card-foreground: #ededf1;
+  --popover: #26262b;
+  --popover-foreground: #ededf1;
+  --primary: #c6c8ce;
+  --primary-foreground: #17181b;
+  --secondary: #2d2d33;
+  --secondary-foreground: #b9b9c1;
+  --muted: #2d2d33;
+  --muted-foreground: #8b8b94;
+  --accent: #36363d;
+  --accent-foreground: #ededf1;
+  --destructive: #f28b82;
+  --destructive-foreground: #17181b;
+  --border: #333339;
+  --input: #333339;
+  --ring: #c6c8ce;
+  --sidebar: #1a1a1e;
+  --sidebar-foreground: #b9b9c1;
+  --sidebar-accent: #232327;
+  --sidebar-accent-foreground: #ededf1;
+  --sidebar-border: #333339;
+  --canvas: #1a1a1e;
+  --chat-user-bg: #232327;
+  --chat-user-fg: #ededf1;
+  --code-block-bg: #1f1f23;
+  --code-block-edge: #2c2c32;
+  --composer-bg: #232327;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-canvas: var(--canvas);
+  --color-chat-user-bg: var(--chat-user-bg);
+  --color-chat-user-fg: var(--chat-user-fg);
+  --color-code-block-bg: var(--code-block-bg);
+  --color-code-block-edge: var(--code-block-edge);
+  --color-composer-bg: var(--composer-bg);
+  --font-sans: var(--font-sans);
+  --font-serif: var(--font-serif);
+  --font-mono: var(--font-mono);
+  --radius-lg: 12px;
+  --radius-md: 7px;
+  --radius-sm: 6px;
+}
+
+@layer base {
+  * { border-color: var(--border); }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button, input, textarea, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; }
+
+  ::selection { background: color-mix(in srgb, var(--foreground) 18%, transparent); }
+}
+
+.os-scroll { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent; }
+.os-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.os-scroll::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--foreground) 16%, transparent); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+.os-scroll::-webkit-scrollbar-track { background: transparent; }
+
+@keyframes stream-cursor {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.15; }
+}
+.stream-cursor { display: inline-block; width: 2px; height: 1.05em; vertical-align: -0.16em; margin-left: 2px; border-radius: 1px; background: currentColor; animation: stream-cursor 1s ease-in-out infinite; }
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-up { animation: fade-up 0.28s cubic-bezier(0.25, 0.1, 0.25, 1) both; }
+
+.prose-alma { font-size: 15px; line-height: 1.7; color: color-mix(in srgb, var(--foreground) 86%, transparent); overflow-wrap: anywhere; }
+.prose-alma > * + * { margin-top: 0.85em; }
+.prose-alma h1, .prose-alma h2, .prose-alma h3 { color: var(--foreground); font-weight: 600; line-height: 1.35; margin-top: 1.7em; margin-bottom: 0.4em; }
+.prose-alma h1 { font-size: 1.3em; }
+.prose-alma h2 { font-size: 1.15em; }
+.prose-alma h3 { font-size: 1.05em; }
+.prose-alma strong { color: var(--foreground); font-weight: 600; }
+.prose-alma code { font-family: var(--font-mono); font-size: 0.88em; background: var(--code-block-bg); border: 1px solid var(--code-block-edge); border-radius: 4px; padding: 1px 3.5px; }
+.prose-alma pre { background: var(--code-block-bg); border: 1px solid var(--code-block-edge); border-radius: 10px; padding: 14px; overflow-x: auto; font-size: 13px; line-height: 1.6; }
+.prose-alma pre code { background: transparent; border: 0; padding: 0; font-size: inherit; }
+.prose-alma ul, .prose-alma ol { padding-left: 1.4em; }
+.prose-alma ul { list-style: disc; }
+.prose-alma ol { list-style: decimal; }
+.prose-alma li + li { margin-top: 0.15em; }
+.prose-alma blockquote { border-left: 2px solid color-mix(in srgb, var(--muted-foreground) 25%, transparent); padding-left: 14px; color: var(--muted-foreground); }
+.prose-alma a { color: var(--primary); font-weight: 500; text-decoration: underline; text-underline-offset: 2px; }
+.prose-alma table { width: fit-content; border-collapse: collapse; font-size: 14px; line-height: 1.55; }
+.prose-alma th { color: var(--muted-foreground); font-weight: 500; font-size: 13px; border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+.prose-alma td { border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); padding: 8px 10px; }
+
+.markstream-host {
+  font-size: 15px;
+  line-height: 1.7;
+  color: color-mix(in srgb, var(--foreground) 86%, transparent);
+}
+.markstream-host .markstream-vue {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.markstream-host .markstream-vue p:first-child {
+  margin-top: 0;
+}
+
+.markstream-host img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}

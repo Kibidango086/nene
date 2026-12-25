@@ -2,11 +2,15 @@ package telegram
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
-	"net/url"
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,13 +19,17 @@ import (
 	tu "github.com/mymmrac/telego/telegoutil"
 
 	"github.com/nene-agent/nene/pkg/bus"
+	"github.com/nene-agent/nene/pkg/netbridge"
 )
 
 type TelegramConfig struct {
-	Token      string   `json:"token"`
-	Proxy      string   `json:"proxy"`
-	AllowFrom  []string `json:"allow_from"`
-	StreamMode bool     `json:"stream_mode"`
+	Token        string                       `json:"token"`
+	AllowFrom    []string                     `json:"allow_from"`
+	StreamMode   bool                         `json:"stream_mode"`
+	ManualStream bool                         `json:"-"` // the OS kernel forwards stream events itself
+	HTTPClient   *http.Client                 `json:"-"`
+	ReadFile     func(string) (string, error) `json:"-"` // VFS reader for attachments
+	WriteFile    func(string, []byte) error   `json:"-"` // VFS writer for incoming media
 }
 
 type StreamState struct {
@@ -127,6 +135,84 @@ func (s *StreamState) GetToolCall(id string) *Part {
 	return s.toolCalls[id]
 }
 
+func (s *StreamState) ShouldUpdate(interval time.Duration) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastMessageSent.IsZero() || time.Since(s.lastMessageSent) > interval
+}
+
+func (s *StreamState) Touch() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastMessageSent = time.Now()
+}
+
+func (s *StreamState) SetToolResult(id, output string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if part, ok := s.toolCalls[id]; ok {
+		if part.State == nil {
+			part.State = make(map[string]interface{})
+		}
+		part.State["status"] = "completed"
+		part.State["output"] = output
+	}
+}
+
+func (s *StreamState) SetToolError(id, errMsg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if part, ok := s.toolCalls[id]; ok {
+		if part.State == nil {
+			part.State = make(map[string]interface{})
+		}
+		part.State["status"] = "error"
+		part.State["error"] = errMsg
+	}
+}
+
+func (s *StreamState) HasToolCalls() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.toolCalls) > 0
+}
+
+// ToolDetails returns the recorded tool calls in stream order.
+func (s *StreamState) ToolDetails() []ToolDetailItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	items := make([]ToolDetailItem, 0, len(s.toolCalls))
+	seen := make(map[string]bool, len(s.toolCalls))
+	add := func(id string, part *Part) {
+		if part == nil || seen[id] {
+			return
+		}
+		seen[id] = true
+		item := ToolDetailItem{
+			ToolName: part.ToolName,
+			ToolID:   id,
+		}
+		if input, ok := part.State["input"].(map[string]interface{}); ok {
+			item.Input = input
+		}
+		if output, ok := part.State["output"].(string); ok {
+			item.Output = output
+		}
+		if errMsg, ok := part.State["error"].(string); ok {
+			item.Error = errMsg
+		}
+		items = append(items, item)
+	}
+	for _, id := range s.toolCallList {
+		add(id, s.toolCalls[id])
+	}
+	for id, part := range s.toolCalls {
+		add(id, part)
+	}
+	return items
+}
+
 func (s *StreamState) GetFinalText() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -151,7 +237,7 @@ func (s *StreamState) GetDisplayContent() string {
 	var parts []string
 
 	if s.iteration > 0 {
-		parts = append(parts, fmt.Sprintf("🔄 Step %d", s.iteration))
+		parts = append(parts, fmt.Sprintf("Step %d", s.iteration))
 	}
 
 	if len(s.toolCalls) > 0 {
@@ -169,17 +255,17 @@ func (s *StreamState) GetDisplayContent() string {
 			}
 
 			var toolBlock strings.Builder
-			toolHeader := fmt.Sprintf("🔧 %s", tool.ToolName)
+			toolHeader := fmt.Sprintf("%s", tool.ToolName)
 			if status, ok := tool.State["status"].(string); ok {
 				switch status {
 				case "pending":
 					toolHeader += " ⏳"
 				case "running":
-					toolHeader += " 🔄"
+					toolHeader += " [running]"
 				case "completed":
-					toolHeader += " ✅"
+					toolHeader += " [done]"
 				case "error":
-					toolHeader += " ❌"
+					toolHeader += " [error]"
 				}
 			}
 			toolBlock.WriteString(toolHeader)
@@ -212,7 +298,7 @@ func (s *StreamState) GetDisplayContent() string {
 		}
 
 		if len(s.toolCallList) > 3 {
-			parts = append(parts, fmt.Sprintf("📋 ... and %d more", len(s.toolCallList)-3))
+			parts = append(parts, fmt.Sprintf("... and %d more", len(s.toolCallList)-3))
 		}
 	}
 
@@ -259,19 +345,11 @@ type ToolDetailItem struct {
 }
 
 func NewTelegramChannel(cfg TelegramConfig, messageBus *bus.MessageBus) (*TelegramChannel, error) {
-	var opts []telego.BotOption
-
-	if cfg.Proxy != "" {
-		proxyURL, parseErr := url.Parse(cfg.Proxy)
-		if parseErr != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", cfg.Proxy, parseErr)
-		}
-		opts = append(opts, telego.WithHTTPClient(&http.Client{
-			Transport: &http.Transport{
-				Proxy: http.ProxyURL(proxyURL),
-			},
-		}))
+	client := cfg.HTTPClient
+	if client == nil {
+		client = netbridge.NewClient(0)
 	}
+	opts := []telego.BotOption{telego.WithHTTPClient(client)}
 
 	bot, err := telego.NewBot(cfg.Token, opts...)
 	if err != nil {
@@ -288,6 +366,10 @@ func NewTelegramChannel(cfg TelegramConfig, messageBus *bus.MessageBus) (*Telegr
 }
 
 func (c *TelegramChannel) Start(ctx context.Context) error {
+	// Do not perform any network call synchronously here: in the WebAssembly
+	// runtime this function can be called from a JS callback (for example
+	// while saving settings), and blocking the JS event loop would deadlock
+	// the Go runtime. Long polling and identity lookups run in goroutines.
 	updates, err := c.bot.UpdatesViaLongPolling(ctx, &telego.GetUpdatesParams{
 		Timeout: 30,
 	})
@@ -296,9 +378,12 @@ func (c *TelegramChannel) Start(ctx context.Context) error {
 	}
 
 	c.setRunning(true)
-	fmt.Printf("Telegram bot connected: @%s\n", c.bot.Username())
+	slog.Info("telegram long polling started")
+	go c.registerBotCommands(ctx)
 
-	go c.handleStreamMessages(ctx)
+	if !c.config.ManualStream {
+		go c.handleStreamMessages(ctx)
+	}
 
 	go func() {
 		for {
@@ -307,7 +392,8 @@ func (c *TelegramChannel) Start(ctx context.Context) error {
 				return
 			case update, ok := <-updates:
 				if !ok {
-					fmt.Println("Updates channel closed")
+					slog.Info("telegram updates channel closed")
+					c.setRunning(false)
 					return
 				}
 				if update.Message != nil {
@@ -322,8 +408,44 @@ func (c *TelegramChannel) Start(ctx context.Context) error {
 	return nil
 }
 
+var botCommands = []telego.BotCommand{
+	{Command: "new", Description: "Start a new conversation"},
+	{Command: "reset", Description: "Reset conversation context"},
+	{Command: "help", Description: "Show available commands"},
+	{Command: "sessions", Description: "List recent conversations"},
+	{Command: "resume", Description: "Resume a conversation: /resume <n|id>"},
+	{Command: "rename", Description: "Rename this conversation"},
+	{Command: "model", Description: "Show or switch the model"},
+	{Command: "compact", Description: "Summarize and compact context"},
+	{Command: "handoff", Description: "Replace context with handoff text"},
+	{Command: "export", Description: "Export this conversation"},
+	{Command: "memory", Description: "Manage memory"},
+	{Command: "status", Description: "Show session status"},
+	{Command: "skills", Description: "List available skills"},
+	{Command: "templates", Description: "List prompt templates"},
+}
+
+func (c *TelegramChannel) registerBotCommands(ctx context.Context) {
+	if err := c.bot.SetMyCommands(ctx, &telego.SetMyCommandsParams{Commands: botCommands}); err != nil {
+		slog.Warn("telegram setMyCommands failed", "err", err)
+	}
+}
+
+// ResetContext clears in-memory streaming state so the next Telegram message
+// starts with a fresh conversation after a context reset.
+func (c *TelegramChannel) ResetContext() {
+	c.streamStates.Range(func(key, _ any) bool {
+		c.streamStates.Delete(key)
+		return true
+	})
+	c.toolDetails.Range(func(key, _ any) bool {
+		c.toolDetails.Delete(key)
+		return true
+	})
+}
+
 func (c *TelegramChannel) Stop(ctx context.Context) error {
-	fmt.Println("Stopping Telegram bot...")
+	slog.Info("stopping telegram bot")
 	c.setRunning(false)
 	return nil
 }
@@ -346,6 +468,15 @@ func (c *TelegramChannel) handleStreamMessages(ctx context.Context) {
 			c.handleStreamEvent(ctx, msg)
 		}
 	}
+}
+
+// HandleStreamMessage lets the OS kernel forward stream events when
+// ManualStream is enabled.
+func (c *TelegramChannel) HandleStreamMessage(ctx context.Context, msg bus.StreamMessage) {
+	if msg.Channel != "telegram" {
+		return
+	}
+	c.handleStreamEvent(ctx, msg)
 }
 
 func (c *TelegramChannel) handleStreamEvent(ctx context.Context, msg bus.StreamMessage) {
@@ -373,8 +504,9 @@ func (c *TelegramChannel) handleStreamEvent(ctx context.Context, msg bus.StreamM
 		} else {
 			state.UpdatePartDelta("main", msg.Content)
 		}
-		if state.lastMessageSent.IsZero() || time.Since(state.lastMessageSent) > 500*time.Millisecond {
+		if state.ShouldUpdate(500 * time.Millisecond) {
 			c.updateStreamMessage(ctx, chatID, state)
+			state.Touch()
 		}
 
 	case bus.StreamEventTextEnd:
@@ -394,20 +526,17 @@ func (c *TelegramChannel) handleStreamEvent(ctx context.Context, msg bus.StreamM
 		state.AddPart(part)
 		state.AddToolCall(msg.ToolCallID, part)
 		c.updateStreamMessage(ctx, chatID, state)
+		state.Touch()
 
 	case bus.StreamEventToolResult:
-		if part := state.GetToolCall(msg.ToolCallID); part != nil {
-			part.State["status"] = "completed"
-			part.State["output"] = msg.ToolResult
-		}
+		state.SetToolResult(msg.ToolCallID, msg.ToolResult)
 		c.updateStreamMessage(ctx, chatID, state)
+		state.Touch()
 
 	case bus.StreamEventToolError:
-		if part := state.GetToolCall(msg.ToolCallID); part != nil {
-			part.State["status"] = "error"
-			part.State["error"] = msg.Error
-		}
+		state.SetToolError(msg.ToolCallID, msg.Error)
 		c.updateStreamMessage(ctx, chatID, state)
+		state.Touch()
 
 	case bus.StreamEventFinish:
 		c.finalizeStreamMessage(ctx, chatID, state)
@@ -424,8 +553,12 @@ func (c *TelegramChannel) updateStreamMessage(ctx context.Context, chatID int64,
 	if content == "" {
 		return
 	}
+	parsed := parseTelegramContent(content, c.config.ReadFile)
+	if strings.TrimSpace(parsed.Text) == "" {
+		return
+	}
 
-	htmlContent := markdownToTelegramHTML(content)
+	htmlContent := markdownToTelegramHTML(parsed.Text)
 
 	const maxLength = 4000
 	if len(htmlContent) > maxLength {
@@ -472,58 +605,118 @@ func (c *TelegramChannel) sendNewStreamMessage(ctx context.Context, chatID int64
 func (c *TelegramChannel) finalizeStreamMessage(ctx context.Context, chatID int64, state *StreamState) {
 	messageID := state.GetMessageID()
 	finalContent := state.GetFinalText()
+	parsed := parseTelegramContent(finalContent, c.config.ReadFile)
+	finalHTML := markdownToTelegramHTML(parsed.Text)
 
 	if messageID != 0 {
-		finalHTML := markdownToTelegramHTML(finalContent)
 		const maxLength = 4000
 		if len(finalHTML) > maxLength {
 			finalHTML = finalHTML[:maxLength] + "\n\n<i>[Message truncated]</i>"
 		}
 		if finalHTML == "" {
-			finalHTML = "✅ Completed"
+			if len(parsed.Tables) > 0 || len(parsed.Photos) > 0 || len(parsed.Documents) > 0 {
+				c.bot.DeleteMessage(ctx, &telego.DeleteMessageParams{
+					ChatID:    telego.ChatID{ID: chatID},
+					MessageID: messageID,
+				})
+			} else {
+				finalHTML = "Completed"
+			}
 		}
+		if finalHTML != "" {
+			editMsg := tu.EditMessageText(tu.ID(chatID), messageID, finalHTML)
+			editMsg.ParseMode = telego.ModeHTML
 
-		editMsg := tu.EditMessageText(tu.ID(chatID), messageID, finalHTML)
-		editMsg.ParseMode = telego.ModeHTML
+			hasTools := state.HasToolCalls()
+			if hasTools {
+				editMsg.ReplyMarkup = tu.InlineKeyboard(
+					tu.InlineKeyboardRow(
+						tu.InlineKeyboardButton("View Details").WithCallbackData("view_details:0"),
+					),
+				)
+			}
 
-		if len(state.toolCalls) > 0 {
-			editMsg.ReplyMarkup = tu.InlineKeyboard(
-				tu.InlineKeyboardRow(
-					tu.InlineKeyboardButton("📋 View Details").WithCallbackData("view_details:0"),
-				),
-			)
-		}
-
-		if _, err := c.bot.EditMessageText(ctx, editMsg); err == nil {
-			if len(state.toolCalls) > 0 {
-				var tools []ToolDetailItem
-				for toolID, tool := range state.toolCalls {
-					item := ToolDetailItem{
-						ToolName: tool.ToolName,
-						ToolID:   toolID,
-					}
-					if input, ok := tool.State["input"].(map[string]interface{}); ok {
-						item.Input = input
-					}
-					if output, ok := tool.State["output"].(string); ok {
-						item.Output = output
-					}
-					if errMsg, ok := tool.State["error"].(string); ok {
-						item.Error = errMsg
-					}
-					tools = append(tools, item)
-				}
+			if _, err := c.bot.EditMessageText(ctx, editMsg); err == nil && hasTools {
 				c.toolDetails.Store(fmt.Sprintf("%d", messageID), &ToolDetails{
 					OriginalContent: finalHTML,
-					Tools:           tools,
+					Tools:           state.ToolDetails(),
 				})
 			}
 		}
-	} else {
-		if finalContent != "" {
-			c.sendNewStreamMessage(ctx, chatID, state, markdownToTelegramHTML(finalContent))
+	} else if finalHTML != "" {
+		c.sendNewStreamMessage(ctx, chatID, state, finalHTML)
+	}
+	c.sendParsedMedia(ctx, chatID, parsed)
+}
+
+func (c *TelegramChannel) sendParsedMedia(ctx context.Context, chatID int64, parsed parsedTelegramContent) {
+	for _, table := range parsed.Tables {
+		png, err := renderTablePNG(table)
+		if err != nil {
+			// Fallback: deliver the table as a preformatted block.
+			msg := tu.Message(tu.ID(chatID), "<pre>"+escapeHTML(table)+"</pre>")
+			msg.ParseMode = telego.ModeHTML
+			if _, err := c.bot.SendMessage(ctx, msg); err != nil {
+				msg.ParseMode = ""
+				msg.Text = table
+				c.bot.SendMessage(ctx, msg)
+			}
+			continue
+		}
+		_ = c.sendPhoto(ctx, chatID, telegramPhoto{Data: png, Name: "table.png"})
+	}
+	for _, photo := range parsed.Photos {
+		if err := c.sendPhoto(ctx, chatID, photo); err != nil && len(photo.Data) > 0 {
+			_ = c.sendDocument(ctx, chatID, telegramDocument{Data: photo.Data, Name: photo.Name, Caption: photo.Caption})
 		}
 	}
+	for _, doc := range parsed.Documents {
+		_ = c.sendDocument(ctx, chatID, doc)
+	}
+}
+
+func (c *TelegramChannel) sendPhoto(ctx context.Context, chatID int64, photo telegramPhoto) error {
+	if len(photo.Data) == 0 && photo.URL == "" {
+		return nil
+	}
+	var input telego.InputFile
+	if len(photo.Data) > 0 {
+		name := photo.Name
+		if name == "" {
+			name = "image.png"
+		}
+		input = tu.FileFromBytes(photo.Data, name)
+	} else {
+		input = tu.FileFromURL(photo.URL)
+	}
+	params := tu.Photo(tu.ID(chatID), input)
+	if photo.Caption != "" {
+		params.Caption = photo.Caption
+	}
+	_, err := c.bot.SendPhoto(ctx, params)
+	return err
+}
+
+func (c *TelegramChannel) sendDocument(ctx context.Context, chatID int64, doc telegramDocument) error {
+	if len(doc.Data) == 0 && doc.URL == "" {
+		return nil
+	}
+	var input telego.InputFile
+	if len(doc.Data) > 0 {
+		name := doc.Name
+		if name == "" {
+			name = "file.bin"
+		}
+		input = tu.FileFromBytes(doc.Data, name)
+	} else {
+		input = tu.FileFromURL(doc.URL)
+	}
+	params := tu.Document(tu.ID(chatID), input)
+	if doc.Caption != "" {
+		params.Caption = doc.Caption
+	}
+	_, err := c.bot.SendDocument(ctx, params)
+	return err
 }
 
 func (c *TelegramChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
@@ -540,25 +733,60 @@ func (c *TelegramChannel) Send(ctx context.Context, msg bus.OutboundMessage) err
 		return nil
 	}
 
-	finalContent := markdownToTelegramHTML(msg.Content)
+	parsed := parseTelegramContent(msg.Content, c.config.ReadFile)
+	if strings.TrimSpace(parsed.Text) != "" {
+		for _, chunk := range splitMessage(parsed.Text, 3000) {
+			finalContent := markdownToTelegramHTML(chunk)
+			const maxLength = 4000
+			if len(finalContent) > maxLength {
+				finalContent = finalContent[:maxLength] + "\n\n<i>[Message truncated]</i>"
+			}
 
-	const maxLength = 4000
-	if len(finalContent) > maxLength {
-		finalContent = finalContent[:maxLength] + "\n\n<i>[Message truncated]</i>"
-	}
+			tgMsg := tu.Message(tu.ID(chatID), finalContent)
+			tgMsg.ParseMode = telego.ModeHTML
 
-	tgMsg := tu.Message(tu.ID(chatID), finalContent)
-	tgMsg.ParseMode = telego.ModeHTML
-
-	if _, err := c.bot.SendMessage(ctx, tgMsg); err != nil {
-		tgMsg.ParseMode = ""
-		_, err = c.bot.SendMessage(ctx, tgMsg)
-		if err != nil {
-			return err
+			if _, err := c.bot.SendMessage(ctx, tgMsg); err != nil {
+				tgMsg.ParseMode = ""
+				tgMsg.Text = chunk
+				if _, err := c.bot.SendMessage(ctx, tgMsg); err != nil {
+					return err
+				}
+			}
 		}
 	}
+	c.sendParsedMedia(ctx, chatID, parsed)
 
 	return nil
+}
+
+// splitMessage splits long text into chunks at line boundaries (or rune
+// boundaries for very long lines) so Telegram's 4096 character limit is not
+// hit, e.g. when /export sends a whole conversation.
+func splitMessage(text string, maxLen int) []string {
+	if maxLen <= 0 || len([]rune(text)) <= maxLen {
+		return []string{text}
+	}
+	runes := []rune(text)
+	var chunks []string
+	for len(runes) > 0 {
+		if len(runes) <= maxLen {
+			chunks = append(chunks, string(runes))
+			break
+		}
+		cut := -1
+		for i := maxLen; i > maxLen/2; i-- {
+			if runes[i] == '\n' {
+				cut = i + 1
+				break
+			}
+		}
+		if cut < 0 {
+			cut = maxLen
+		}
+		chunks = append(chunks, string(runes[:cut]))
+		runes = runes[cut:]
+	}
+	return chunks
 }
 
 func (c *TelegramChannel) handleMessage(ctx context.Context, update telego.Update) {
@@ -594,7 +822,9 @@ func (c *TelegramChannel) handleMessage(ctx context.Context, update telego.Updat
 		content += message.Caption
 	}
 
-	if content == "" {
+	media := c.collectIncomingMedia(ctx, message)
+
+	if content == "" && len(media) == 0 {
 		return
 	}
 
@@ -611,7 +841,114 @@ func (c *TelegramChannel) handleMessage(ctx context.Context, update telego.Updat
 		"first_name": user.FirstName,
 	}
 
-	c.HandleMessage(senderID, fmt.Sprintf("%d", chatID), content, nil, metadata, c.config.StreamMode)
+	c.HandleMessage(senderID, fmt.Sprintf("%d", chatID), content, media, metadata, c.config.StreamMode)
+}
+
+func (c *TelegramChannel) collectIncomingMedia(ctx context.Context, message *telego.Message) []string {
+	type mediaRef struct {
+		fileID   string
+		fileName string
+		index    int
+	}
+	var refs []mediaRef
+	if message.Photo != nil && len(message.Photo) > 0 {
+		best := message.Photo[len(message.Photo)-1]
+		for _, p := range message.Photo {
+			if p.Width*p.Height > best.Width*best.Height {
+				best = p
+			}
+		}
+		if best.FileID != "" {
+			refs = append(refs, mediaRef{fileID: best.FileID, index: 0})
+		}
+	}
+	if doc := message.Document; doc != nil && strings.HasPrefix(strings.ToLower(doc.MimeType), "image/") && doc.MimeType != "image/svg+xml" {
+		refs = append(refs, mediaRef{fileID: doc.FileID, fileName: doc.FileName, index: len(refs)})
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	client := c.config.HTTPClient
+	if client == nil {
+		client = netbridge.NewClient(60 * time.Second)
+	}
+	var out []string
+	for _, ref := range refs {
+		file, err := c.bot.GetFile(ctx, &telego.GetFileParams{FileID: ref.fileID})
+		if err != nil || file == nil || file.FilePath == "" {
+			slog.Warn("telegram getFile failed", "err", err)
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.bot.FileDownloadURL(file.FilePath), nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			slog.Warn("telegram download image failed", "err", err)
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 || len(data) == 0 {
+			slog.Warn("telegram image read failed", "status", resp.StatusCode, "err", readErr)
+			continue
+		}
+		ext := imageExt(file.FilePath, ref.fileName, data)
+		name := fmt.Sprintf("telegram-%d-%d-%d.%s", message.Chat.ID, message.MessageID, ref.index, ext)
+		path := "/workspace/uploads/" + name
+		if c.config.WriteFile != nil {
+			if err := c.config.WriteFile(path, data); err != nil {
+				slog.Warn("telegram save image failed", "err", err)
+				continue
+			}
+			out = append(out, path)
+		} else {
+			out = append(out, "data:"+imageMime(ext)+";base64,"+base64.StdEncoding.EncodeToString(data))
+		}
+	}
+	return out
+}
+
+func imageExt(filePath, fileName string, data []byte) string {
+	if len(data) > 0 {
+		switch http.DetectContentType(data) {
+		case "image/png":
+			return "png"
+		case "image/webp":
+			return "webp"
+		case "image/gif":
+			return "gif"
+		case "image/jpeg":
+			return "jpg"
+		}
+	}
+	for _, name := range []string{fileName, filePath} {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".jpg", ".jpeg":
+			return "jpg"
+		case ".png":
+			return "png"
+		case ".webp":
+			return "webp"
+		case ".gif":
+			return "gif"
+		}
+	}
+	return "jpg"
+}
+
+func imageMime(ext string) string {
+	switch ext {
+	case "png":
+		return "image/png"
+	case "webp":
+		return "image/webp"
+	case "gif":
+		return "image/gif"
+	default:
+		return "image/jpeg"
+	}
 }
 
 func (c *TelegramChannel) handleCallbackQuery(ctx context.Context, update telego.Update) {
@@ -678,7 +1015,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 		if len(details.Tools) > 0 {
 			keyboard = tu.InlineKeyboard(
 				tu.InlineKeyboardRow(
-					tu.InlineKeyboardButton("📋 View Details").WithCallbackData("view_details:1"),
+					tu.InlineKeyboardButton("View Details").WithCallbackData("view_details:1"),
 				),
 			)
 		}
@@ -690,7 +1027,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 		tool := details.Tools[toolIdx]
 
 		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("<b>🔧 Tool %d/%d: %s</b>\n", page, len(details.Tools), tool.ToolName))
+		sb.WriteString(fmt.Sprintf("<b>Tool %d/%d: %s</b>\n", page, len(details.Tools), tool.ToolName))
 		sb.WriteString(fmt.Sprintf("ID: <code>%s</code>\n", tool.ToolID))
 
 		if tool.Input != nil && len(tool.Input) > 0 {
@@ -699,7 +1036,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 			if len(argsStr) > 1500 {
 				argsStr = argsStr[:1500] + "\n...[truncated]"
 			}
-			sb.WriteString(fmt.Sprintf("\n<b>Input:</b>\n<pre>%s</pre>\n", argsStr))
+			sb.WriteString(fmt.Sprintf("\n<b>Input:</b>\n<pre>%s</pre>\n", escapeHTML(argsStr)))
 		}
 
 		if tool.Output != "" {
@@ -707,7 +1044,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 			if len(output) > 1500 {
 				output = output[:1500] + "\n...[truncated]"
 			}
-			sb.WriteString(fmt.Sprintf("\n<b>Output:</b>\n<pre>%s</pre>\n", output))
+			sb.WriteString(fmt.Sprintf("\n<b>Output:</b>\n<pre>%s</pre>\n", escapeHTML(output)))
 		}
 
 		if tool.Error != "" {
@@ -715,7 +1052,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 			if len(errMsg) > 1000 {
 				errMsg = errMsg[:1000] + "\n...[truncated]"
 			}
-			sb.WriteString(fmt.Sprintf("\n<b>Error:</b>\n<pre>%s</pre>\n", errMsg))
+			sb.WriteString(fmt.Sprintf("\n<b>Error:</b>\n<pre>%s</pre>\n", escapeHTML(errMsg)))
 		}
 
 		content = sb.String()
@@ -724,7 +1061,7 @@ func (c *TelegramChannel) showToolDetailPage(ctx context.Context, chatID, messag
 		if page > 1 {
 			buttons = append(buttons, tu.InlineKeyboardButton("◀ Prev").WithCallbackData(fmt.Sprintf("view_details:%d", page-1)))
 		}
-		buttons = append(buttons, tu.InlineKeyboardButton("📋 Back").WithCallbackData("view_details:0"))
+		buttons = append(buttons, tu.InlineKeyboardButton("Back").WithCallbackData("view_details:0"))
 		if page < len(details.Tools) {
 			buttons = append(buttons, tu.InlineKeyboardButton("Next ▶").WithCallbackData(fmt.Sprintf("view_details:%d", page+1)))
 		}
@@ -754,16 +1091,14 @@ func extractChatAndMessageID(msg telego.MaybeInaccessibleMessage) (int64, int, b
 }
 
 func (c *TelegramChannel) sendErrorMessage(ctx context.Context, chatID int64, errorMsg string) {
-	htmlContent := markdownToTelegramHTML(fmt.Sprintf("❌ Error: %s", errorMsg))
+	htmlContent := markdownToTelegramHTML(fmt.Sprintf("Error: %s", errorMsg))
 	msg := tu.Message(tu.ID(chatID), htmlContent)
 	msg.ParseMode = telego.ModeHTML
 	c.bot.SendMessage(ctx, msg)
 }
 
 func parseChatID(chatIDStr string) (int64, error) {
-	var id int64
-	_, err := fmt.Sscanf(chatIDStr, "%d", &id)
-	return id, err
+	return strconv.ParseInt(strings.TrimSpace(chatIDStr), 10, 64)
 }
 
 func markdownToTelegramHTML(text string) string {
@@ -777,11 +1112,13 @@ func markdownToTelegramHTML(text string) string {
 	inlineCodes := extractInlineCodes(text)
 	text = inlineCodes.text
 
-	text = regexp.MustCompile(`^#{1,6}\s+(.+)$`).ReplaceAllString(text, "<b>$1</b>")
-	text = regexp.MustCompile(`^>\s*(.*)$`).ReplaceAllString(text, "<i>$1</i>")
-	text = regexp.MustCompile(`^---+\s*$`).ReplaceAllString(text, "─"+strings.Repeat("─", 30))
-
+	// Escape raw HTML first, then apply Markdown formatting so generated
+	// Telegram HTML tags are not escaped themselves.
 	text = escapeHTML(text)
+
+	text = regexp.MustCompile(`(?m)^#{1,6}\s+(.+)$`).ReplaceAllString(text, "<b>$1</b>")
+	text = regexp.MustCompile(`(?m)^>\s*(.*)$`).ReplaceAllString(text, "<blockquote>$1</blockquote>")
+	text = regexp.MustCompile(`(?m)^---+\s*$`).ReplaceAllString(text, "──────────────")
 
 	text = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`).ReplaceAllString(text, `<a href="$2">$1</a>`)
 	text = regexp.MustCompile(`\*\*(.+?)\*\*`).ReplaceAllString(text, "<b>$1</b>")

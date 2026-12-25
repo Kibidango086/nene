@@ -1,0 +1,177 @@
+// ==UserScript==
+// @name         Nene Network Bridge
+// @namespace    https://nene.os/bridge
+// @version      3.0.0
+// @description  Bridges Nene (WebAssembly) network requests through GM_xmlhttpRequest so the micro OS can reach the internet despite browser CORS.
+// @author       Nene
+// @match        *://*/*
+// @match        file:///*
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @connect      *
+// @run-at       document-start
+// @noframes
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  // Only activate on Nene pages (index.html declares <meta name="nene-os" content="true">).
+  function isNenePage() {
+    return !!document.querySelector('meta[name="nene-os"]');
+  }
+
+  function markBridge() {
+    if (!isNenePage()) return false;
+    try {
+      document.documentElement.setAttribute("data-nene-bridge", "3.0");
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }
+
+  function post(type, payload) {
+    window.postMessage(Object.assign({ source: "nene-bridge", type }, payload || {}), "*");
+  }
+
+  function b64ToBytes(b64) {
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function utf8ToB64(str) {
+    return bytesToB64(new TextEncoder().encode(str));
+  }
+
+  function decodeBody(b64) {
+    const bytes = b64ToBytes(b64);
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return bytes.buffer;
+    }
+  }
+
+  function parseHeaders(raw) {
+    const headers = {};
+    if (!raw) return headers;
+    for (const line of String(raw).split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx <= 0) continue;
+      const key = line.slice(0, idx).trim();
+      const value = line.slice(idx + 1).trim();
+      if (!key) continue;
+      if (headers[key] !== undefined) {
+        headers[key] = Array.isArray(headers[key]) ? headers[key].concat(value) : [headers[key], value];
+      } else {
+        headers[key] = value;
+      }
+    }
+    return headers;
+  }
+
+  const active = new Map();
+
+  function sendRequest(id, req) {
+    let sentTextLen = 0;
+    let headersSent = false;
+
+    function sendHeaders(resp) {
+      if (headersSent) return;
+      headersSent = true;
+      post("net-headers", { id, status: resp.status || 0, headers: parseHeaders(resp.responseHeaders) });
+    }
+
+    function sendTextDelta(resp) {
+      if (typeof resp.responseText !== "string") return;
+      const full = resp.responseText;
+      if (full.length > sentTextLen) {
+        const delta = full.slice(sentTextLen);
+        sentTextLen = full.length;
+        post("net-chunk", { id, data: utf8ToB64(delta) });
+      }
+    }
+
+    const data = req.body ? decodeBody(req.body) : undefined;
+    const details = {
+      method: (req.method || "GET").toUpperCase(),
+      url: req.url,
+      headers: req.headers || {},
+      data,
+      timeout: 0,
+      onprogress(resp) {
+        if (!headersSent && (resp.status || resp.responseText)) sendHeaders(resp);
+        sendTextDelta(resp);
+      },
+      onload(resp) {
+        sendHeaders(resp);
+        sendTextDelta(resp);
+        post("net-end", { id });
+        active.delete(id);
+      },
+      onerror(resp) {
+        post("net-error", { id, error: resp && resp.error ? String(resp.error) : "network error" });
+        active.delete(id);
+      },
+      ontimeout() {
+        post("net-error", { id, error: "request timeout" });
+        active.delete(id);
+      },
+      onabort() {
+        post("net-error", { id, error: "request aborted" });
+        active.delete(id);
+      },
+    };
+
+    try {
+      const handle = GM_xmlhttpRequest(details);
+      active.set(id, handle);
+    } catch (err) {
+      post("net-error", { id, error: String(err && err.message ? err.message : err) });
+    }
+  }
+
+  window.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (!d || d.source !== "nene-os") return;
+    if (!isNenePage()) return;
+    if (d.type === "ping") {
+      markBridge();
+      post("pong", {});
+      return;
+    }
+    if (d.type === "net-start" && d.id && d.req) {
+      sendRequest(d.id, d.req);
+      return;
+    }
+    if (d.type === "net-abort" && d.id) {
+      const handle = active.get(d.id);
+      if (handle && typeof handle.abort === "function") {
+        try {
+          handle.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      active.delete(d.id);
+    }
+  });
+
+  // Announce availability once the page is ready.
+  window.addEventListener("DOMContentLoaded", () => {
+    if (markBridge()) post("pong", {});
+  });
+  markBridge();
+})();
