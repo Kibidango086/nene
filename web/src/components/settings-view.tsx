@@ -1,7 +1,7 @@
 "use client"
 import * as React from "react"
 import { motion } from "motion/react"
-import { Save, Plus, Trash2, RefreshCw, AlertTriangle, KeyRound, Bot, Send, Wrench, SlidersHorizontal, Palette, ChevronLeft, Network, Download, ExternalLink, Brain, FileText, RotateCcw, Eye } from "lucide-react"
+import { Save, Plus, Trash2, RefreshCw, AlertTriangle, KeyRound, Bot, Send, Wrench, SlidersHorizontal, Palette, ChevronLeft, Network, Download, ExternalLink, Brain, FileText, RotateCcw, Eye, Bell } from "lucide-react"
 import type { Config, TelegramStatus } from "@/lib/types"
 import { callOS, callJSON, recheckBridge } from "@/lib/host"
 import { notify, notifyError } from "@/lib/notice"
@@ -28,7 +28,7 @@ interface SettingsProps {
 const TOOL_KEYS = [
   "shell", "read_file", "write_file", "list_files", "web_search", "web_fetch", "think",
   "memory_store", "memory_recall", "memory_forget", "memory_note", "message",
-  "history_search", "history_read", "spawn",
+  "history_search", "history_read", "spawn", "schedule", "notify",
 ]
 
 function Section({ icon, title, description, children }: { icon: React.ReactNode; title: string; description?: string; children: React.ReactNode }) {
@@ -77,6 +77,10 @@ export function SettingsView({ config, onBack, onSaved, bridgeInstalled, onReche
   const [saving, setSaving] = React.useState(false)
   const [tg, setTg] = React.useState<TelegramStatus | null>(null)
   const [resettingTelegram, setResettingTelegram] = React.useState(false)
+  const [notifyPermission, setNotifyPermission] = React.useState<string>(() => {
+    if (typeof window === "undefined" || typeof Notification === "undefined") return "unsupported"
+    return Notification.permission
+  })
 
   React.useEffect(() => { setDraft(JSON.parse(JSON.stringify(config || {}))) }, [config])
   React.useEffect(() => {
@@ -252,6 +256,29 @@ export function SettingsView({ config, onBack, onSaved, bridgeInstalled, onReche
                 </div>
               </Section>
 
+              <Section icon={<Bell />} title={t("settings.notifyTitle")} description={t("settings.notifyDesc")}>
+                <Row
+                  label={
+                    notifyPermission === "granted" ? t("settings.notifyGranted")
+                      : notifyPermission === "denied" ? t("settings.notifyDenied")
+                        : notifyPermission === "unsupported" ? t("settings.notifyUnsupported")
+                          : t("settings.notifyDefault")
+                  }
+                >
+                  <HaloButton
+                    variant="outline"
+                    size="sm"
+                    disabled={notifyPermission === "unsupported" || notifyPermission === "denied"}
+                    onClick={() => {
+                      if (typeof Notification === "undefined") return
+                      void Notification.requestPermission().then((p) => setNotifyPermission(p))
+                    }}
+                    className="h-[28px]"
+                  >
+                    <Bell className="size-3.5" /> {t("settings.notifyEnable")}
+                  </HaloButton>
+                </Row>
+              </Section>
               <Section icon={<KeyRound />} title={t("settings.defaults")} description={t("settings.defaultsDesc")}>
                 <Row label={t("settings.defaultProvider")}>
                   <SelectControl

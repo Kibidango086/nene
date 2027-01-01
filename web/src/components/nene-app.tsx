@@ -1,7 +1,7 @@
 "use client"
 import * as React from "react"
 import { AnimatePresence, motion } from "motion/react"
-import { Brain, FolderOpen, Terminal, Menu, AlertCircle, Archive, ArchiveRestore, Network, Download, ExternalLink, RefreshCw, Cpu } from "lucide-react"
+import { Brain, FolderOpen, Terminal, Menu, AlertCircle, Archive, ArchiveRestore, Network, Download, ExternalLink, RefreshCw, Cpu, Bell } from "lucide-react"
 import type { Config, ChatState, Message, Session, OSInfo, TimelineItem } from "@/lib/types"
 import { bootWasm, callJSON, callOS, onEvent, recheckBridge } from "@/lib/host"
 import { notify, notifyError } from "@/lib/notice"
@@ -22,6 +22,36 @@ function applyTheme(cfg: Config | null) {
   if (typeof document === "undefined") return
   const t = String(cfg?.ui?.theme || "light")
   document.documentElement.classList.toggle("dark", t === "dark" || t === "soft-dark")
+}
+
+interface NotificationPayload { title: string; body: string; kind?: string }
+
+function deliverNotification(payload: NotificationPayload) {
+  const title = payload.title || "Nene"
+  const body = payload.body || ""
+  notify(title, body, payload.kind === "missed" ? "default" : "success")
+  if (typeof window === "undefined" || typeof Notification === "undefined") return
+  const show = () => {
+    try {
+      const n = new Notification(title, {
+        body,
+        icon: "/icon.svg",
+        tag: `nene-${payload.kind || "notify"}-${Date.now()}`,
+      })
+      n.onclick = () => {
+        try { window.focus(); n.close() } catch { /* ignore */ }
+      }
+    } catch { /* ignore browser notification errors */ }
+  }
+  if (Notification.permission === "granted") {
+    show()
+  } else if (Notification.permission === "default") {
+    try {
+      void Notification.requestPermission().then((perm) => {
+        if (perm === "granted") show()
+      }).catch(() => { /* ignore */ })
+    } catch { /* ignore */ }
+  }
 }
 
 export function NeneApp() {
@@ -49,6 +79,8 @@ export function NeneApp() {
   const turnStartRef = React.useRef(-1)
   const turnSessionRef = React.useRef("")
   const messagesRef = React.useRef<Message[]>([])
+  const notifyQueueRef = React.useRef<NotificationPayload[]>([])
+  const appReadyRef = React.useRef(false)
 
   const refresh = React.useCallback(() => {
     const cfg = callJSON<Config>("config")
@@ -162,6 +194,16 @@ export function NeneApp() {
         }
         return
       }
+      if (ev.type === "notification") {
+        const payload: NotificationPayload = {
+          title: String(ev.title || "Nene"),
+          body: String(ev.body || ""),
+          kind: ev.kind ? String(ev.kind) : undefined,
+        }
+        if (appReadyRef.current) deliverNotification(payload)
+        else notifyQueueRef.current.push(payload)
+        return
+      }
       if (ev.type === "bridge") { setBridgeInstalled(Boolean(ev.installed)); return }
       if (ev.type === "config" || ev.type === "runtime") { refresh() }
       if (ev.type === "sessions-updated") { setTimeout(() => { refreshChat(); refresh() }, 60) }
@@ -177,6 +219,11 @@ export function NeneApp() {
       setBridgeInstalled(recheckBridge())
       setTimeout(() => setBridgeInstalled(recheckBridge()), 900)
       setTimeout(() => { if (inputRef.current) inputRef.current.focus() }, 120)
+      appReadyRef.current = true
+      setTimeout(() => {
+        const queued = notifyQueueRef.current.splice(0)
+        queued.forEach((payload) => deliverNotification(payload))
+      }, 450)
     }).catch((e) => {
       setFatal(e instanceof Error ? e.message : String(e))
       setBooting(false)

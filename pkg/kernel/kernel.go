@@ -26,6 +26,7 @@ import (
 	"github.com/nene-agent/nene/pkg/model/echo"
 	"github.com/nene-agent/nene/pkg/model/openai"
 	"github.com/nene-agent/nene/pkg/prompt"
+	"github.com/nene-agent/nene/pkg/scheduler"
 	"github.com/nene-agent/nene/pkg/sessions"
 	"github.com/nene-agent/nene/pkg/telegram"
 	"github.com/nene-agent/nene/pkg/tool"
@@ -83,6 +84,7 @@ type Kernel struct {
 	dispatcher  *agent.Dispatcher
 	telegram    *telegram.TelegramChannel
 	telegramRun bool
+	sched       *scheduler.Scheduler
 	started     bool
 }
 
@@ -148,6 +150,10 @@ func (k *Kernel) startRuntime() error {
 	cfg := k.cfg
 	k.mu.Unlock()
 
+	sched := scheduler.New(k.fs, k.emit)
+	k.mu.Lock()
+	k.sched = sched
+	k.mu.Unlock()
 	engine := prompt.New(k.fs, WorkspaceDir, cfg.Agent.AgentsFiles)
 	resolver := resolverFor(cfg)
 	disabled := map[string]bool{}
@@ -231,11 +237,12 @@ func (k *Kernel) startRuntime() error {
 	k.telegramRun = tgRun
 	k.mu.Unlock()
 
-	k.runWG.Add(4)
+	k.runWG.Add(5)
 	go func() { defer k.runWG.Done(); dispatcher.Run(runCtx) }()
 	go func() { defer k.runWG.Done(); k.streamLoop(runCtx) }()
 	go func() { defer k.runWG.Done(); k.outboundLoop(runCtx) }()
 	go func() { defer k.runWG.Done(); k.sleepLoop(runCtx, cfg) }()
+	go func() { defer k.runWG.Done(); sched.Run(runCtx) }()
 	k.emit("runtime", map[string]any{"telegram": tgRun, "model": cfg.DefaultModel, "provider": cfg.DefaultProvider})
 	return nil
 }
@@ -533,6 +540,13 @@ func (k *Kernel) buildTools(cfg *config.Config, provider model.Provider, modelNa
 	add(mgr, msgTool)
 	add(mgr, tool.NewHistorySearchTool(k.sessions))
 	add(mgr, tool.NewHistoryReadTool(k.sessions))
+	if k.sched != nil {
+		add(mgr, tool.NewScheduleTool(k.sched))
+	}
+	add(mgr, tool.NewNotifyTool(func(title, body string) error {
+		k.emit("notification", map[string]any{"title": title, "body": body, "kind": "notify"})
+		return nil
+	}))
 
 	// Subagents get a restricted toolset (no memory/message/history/spawn).
 	sub := tool.NewManager()

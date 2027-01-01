@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils"
 const TOOL_KEYS = [
   "shell", "read_file", "write_file", "list_files", "web_search", "web_fetch", "think",
   "memory_store", "memory_recall", "memory_forget", "memory_note", "message",
-  "history_search", "history_read", "spawn",
+  "history_search", "history_read", "spawn", "schedule", "notify",
 ]
 
 interface ComposerProps {
