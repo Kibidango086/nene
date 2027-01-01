@@ -3,14 +3,104 @@
 package config
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
+	"sync"
 
 	"github.com/nene-agent/nene/pkg/vfs"
 )
 
 const ConfigPath = "/etc/nene.json"
+
+const encryptedPrefix = "NENEENC1:"
+
+var (
+	keyMu         sync.RWMutex
+	encryptionKey []byte
+)
+
+// SetEncryptionKey enables AES-256-GCM encryption of /etc/nene.json at rest.
+// The key itself lives in the browser host, not in the VFS.
+func SetEncryptionKey(key []byte) {
+	keyMu.Lock()
+	defer keyMu.Unlock()
+	if len(key) == 32 || len(key) == 24 || len(key) == 16 {
+		encryptionKey = append([]byte(nil), key...)
+	} else {
+		encryptionKey = nil
+	}
+}
+
+func EncryptionEnabled() bool {
+	keyMu.RLock()
+	defer keyMu.RUnlock()
+	return len(encryptionKey) > 0
+}
+
+func encryptConfig(plain []byte) ([]byte, error) {
+	keyMu.RLock()
+	key := append([]byte(nil), encryptionKey...)
+	keyMu.RUnlock()
+	if len(key) == 0 {
+		return plain, nil
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	sealed := gcm.Seal(nil, nonce, plain, []byte(ConfigPath))
+	payload := append(nonce, sealed...)
+	out := []byte(encryptedPrefix + base64.StdEncoding.EncodeToString(payload) + "\n")
+	return out, nil
+}
+
+func decryptConfig(raw []byte) ([]byte, bool, error) {
+	text := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(text, encryptedPrefix) {
+		return raw, false, nil
+	}
+	keyMu.RLock()
+	key := append([]byte(nil), encryptionKey...)
+	keyMu.RUnlock()
+	if len(key) == 0 {
+		return nil, true, fmt.Errorf("encrypted config but no config key is available")
+	}
+	payload, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, encryptedPrefix))
+	if err != nil {
+		return nil, true, fmt.Errorf("decode encrypted config: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, true, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(payload) < gcm.NonceSize() {
+		return nil, true, fmt.Errorf("encrypted config is truncated")
+	}
+	nonce, ciphertext := payload[:gcm.NonceSize()], payload[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(ConfigPath))
+	if err != nil {
+		return nil, true, fmt.Errorf("decrypt config: %w", err)
+	}
+	return plain, true, nil
+}
 
 type TelegramConfig struct {
 	Token      string   `json:"token"`
@@ -148,6 +238,11 @@ func Load(fs *vfs.FS) (*Config, error) {
 		}
 		return nil, err
 	}
+	plain, _, err := decryptConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ConfigPath, err)
+	}
+	raw = plain
 	cfg := Default()
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", ConfigPath, err)
@@ -182,7 +277,14 @@ func Save(fs *vfs.FS, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return fs.WriteFile(ConfigPath, append(data, '\n'))
+	data = append(data, '\n')
+	if EncryptionEnabled() {
+		data, err = encryptConfig(data)
+		if err != nil {
+			return fmt.Errorf("encrypt config: %w", err)
+		}
+	}
+	return fs.WriteFile(ConfigPath, data)
 }
 
 func defaultModelFor(typ string) string {

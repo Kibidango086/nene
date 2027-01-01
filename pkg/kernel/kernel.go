@@ -93,6 +93,7 @@ func Boot(ctx context.Context, fs *vfs.FS, emit func(string, any)) (*Kernel, err
 	if emit == nil {
 		emit = func(string, any) {}
 	}
+	loadHostConfigKey()
 	for _, dir := range []string{"/etc", "/workspace", "/home", "/var", "/var/memory", "/var/sessions", "/prompts", "/skills"} {
 		_ = fs.MkdirAll(dir)
 	}
@@ -104,6 +105,12 @@ func Boot(ctx context.Context, fs *vfs.FS, emit func(string, any)) (*Kernel, err
 	cfg, err := config.Load(fs)
 	if err != nil {
 		return nil, err
+	}
+	if config.EncryptionEnabled() {
+		// Migrate a legacy plaintext config to encrypted storage.
+		if err := config.Save(fs, cfg); err != nil {
+			return nil, fmt.Errorf("encrypt config: %w", err)
+		}
 	}
 	memStore, err := memory.NewStore(fs)
 	if err != nil {

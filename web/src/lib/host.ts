@@ -1,6 +1,9 @@
 "use client"
 import type { ApiResult } from "./types"
 import { runAlpineBinaryFile, runAlpineCommand } from "./alpine-vm"
+import { emitEvent } from "./host-events"
+export { emitEvent, onEvent } from "./host-events"
+import { bridgeNetAbort, bridgeNetStart, initBridge, isBridgeReady, recheckBridgeHandshake } from "./bridge"
 
 declare global {
   interface Window {
@@ -15,6 +18,7 @@ declare global {
       runPython?: (id: string, code: string, stdin: string, argvJSON: string, filename: string, filesJSON: string) => void
       runLinux?: (id: string, command: string, timeoutMs: number) => void
       runLinuxBinary?: (id: string, encoded: string, name: string, argsJSON: string, timeoutMs: number) => void
+      configKey?: () => string
       [k: string]: unknown
     }
     neneNetOnHeaders?: (id: string, status: number, headers: Record<string, string | string[]>) => void
@@ -34,7 +38,6 @@ declare global {
   }
 }
 
-const listeners = new Set<(ev: { type: string; [k: string]: unknown }) => void>()
 const STORE_PREFIX = "nene:"
 const DISK_DB_NAME = "nene-userdisk"
 const DISK_STORE = "files"
@@ -149,20 +152,7 @@ function initUserDisk(): Promise<void> {
   return diskInitPromise
 }
 
-let bridgeAvailable = false
-let bridgePingSent = false
 const activeRequests = new Map<string, { kind: "bridge" | "fetch"; controller?: AbortController }>()
-
-export function emitEvent(ev: { type: string; [k: string]: unknown }) {
-  listeners.forEach((l) => {
-    try { l(ev) } catch { /* ignore */ }
-  })
-}
-
-export function onEvent(cb: (ev: { type: string; [k: string]: unknown }) => void) {
-  listeners.add(cb)
-  return () => { listeners.delete(cb) }
-}
 
 function readStore(prefix: string) {
   const keys: string[] = []
@@ -196,56 +186,6 @@ function bytesToB64(bytes: Uint8Array): string {
   const chunk = 0x8000
   for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
   return btoa(bin)
-}
-
-function markBridgeDetected() {
-  if (bridgeAvailable) return
-  bridgeAvailable = true
-  emitEvent({ type: "bridge", installed: true })
-}
-
-function pingBridge() {
-  try {
-    window.postMessage({ source: "nene-os", type: "ping" }, "*")
-  } catch { /* ignore */ }
-  if (!bridgePingSent) {
-    bridgePingSent = true
-    window.setTimeout(() => { try { window.postMessage({ source: "nene-os", type: "ping" }, "*") } catch { /* ignore */ } }, 350)
-    window.setTimeout(() => { try { window.postMessage({ source: "nene-os", type: "ping" }, "*") } catch { /* ignore */ } }, 1200)
-  }
-}
-
-function installBridgeMessageListener() {
-  if (window.__neneBridgeListener) return
-  window.__neneBridgeListener = true
-  window.addEventListener("message", (ev) => {
-    const d = ev.data as Record<string, unknown> | null
-    if (!d || d.source !== "nene-bridge") return
-    const type = String(d.type || "")
-    if (type === "pong") {
-      markBridgeDetected()
-      return
-    }
-    const id = d.id != null ? String(d.id) : ""
-    if (!id) return
-    if (type === "net-headers") {
-      window.neneNetOnHeaders?.(id, Number(d.status || 0), (d.headers as Record<string, string | string[]>) || {})
-      return
-    }
-    if (type === "net-chunk") {
-      if (typeof d.data === "string" && d.data) window.neneNetOnChunk?.(id, d.data)
-      return
-    }
-    if (type === "net-end") {
-      activeRequests.delete(id)
-      window.neneNetOnEnd?.(id)
-      return
-    }
-    if (type === "net-error") {
-      activeRequests.delete(id)
-      window.neneNetOnError?.(id, String(d.error || "network error"))
-    }
-  })
 }
 
 async function fetchStream(id: string, req: { url: string; method: string; headers?: Record<string, string>; body?: string }, controller: AbortController) {
@@ -383,214 +323,58 @@ function renderTablePNG(markdown: string): string {
   return url.slice(url.indexOf(",") + 1)
 }
 
-const PYODIDE_VERSION = "0.28.3"
-const PYODIDE_BASE = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`
-let pyodidePromise: Promise<any> | null = null
+let pyWorker: Worker | null = null
+let pySeq = 0
+const pyPending = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>()
 
-function loadPyodideRuntime(): Promise<any> {
-  if (pyodidePromise) return pyodidePromise
-  pyodidePromise = (async () => {
-    if (typeof window.loadPyodide !== "function") {
-      await new Promise<void>((resolve, reject) => {
-        const s = document.createElement("script")
-        s.src = `${PYODIDE_BASE}pyodide.js`
-        s.onload = () => resolve()
-        s.onerror = () => reject(new Error("failed to load Pyodide from CDN"))
-        document.head.appendChild(s)
-      })
-    }
-    return await window.loadPyodide!({ indexURL: PYODIDE_BASE })
-  })().catch((err) => {
-    pyodidePromise = null
-    throw err
-  })
-  return pyodidePromise
-}
-
-const VFS_SCAN_ROOTS = ["/workspace", "/home", "/etc", "/prompts", "/skills", "/var", "/tmp"]
-const PY_MAX_MOUNT_FILE = 8 * 1024 * 1024
-const PY_MAX_MOUNT_TOTAL = 24 * 1024 * 1024
-const PY_MAX_SYNC_FILE = 8 * 1024 * 1024
-let mountedVfsHashes = new Map<string, string>()
-let pyodideHome: string | null = null
-
-function mapVfsToPy(path: string): string {
-  return path
-}
-
-function mapPyToVfs(path: string): string {
-  return path
-}
-
-function pyIsDir(FS: any, path: string): boolean {
-  try {
-    const st = FS.stat(path)
-    return (st.mode & 0o170000) === 0o040000
-  } catch {
-    return false
+function resetPyWorker(err?: Error) {
+  if (pyWorker) {
+    try { pyWorker.terminate() } catch { /* ignore */ }
+    pyWorker = null
   }
+  if (err) {
+    for (const [, pending] of pyPending) pending.reject(err)
+  }
+  pyPending.clear()
 }
 
-function resetPyodideRuntime() {
-  pyodidePromise = null
-  mountedVfsHashes = new Map<string, string>()
-  pyodideHome = null
+function ensurePyWorker(): Worker {
+  if (pyWorker) return pyWorker
+  if (typeof Worker === "undefined") throw new Error("Python requires Web Workers")
+  const worker = new Worker("/pyodide-worker.js")
+  worker.onmessage = (ev: MessageEvent) => {
+    const data = ev.data as { id?: number; ok?: boolean; oom?: boolean; error?: string; [k: string]: unknown }
+    if (typeof data?.id !== "number") return
+    const pending = pyPending.get(data.id)
+    if (!pending) return
+    pyPending.delete(data.id)
+    if (!data.ok) {
+      if (data.oom) resetPyWorker()
+      pending.reject(new Error(data.error || "python runtime failed"))
+      return
+    }
+    pending.resolve(data)
+  }
+  worker.onerror = (ev: ErrorEvent) => {
+    resetPyWorker(new Error(ev.message || "Pyodide worker crashed"))
+  }
+  pyWorker = worker
+  return worker
 }
 
-function mountVfsIntoPyodide(py: any, snapshot: Record<string, string>): string[] {
-  const FS = py.FS
-  const warnings: string[] = []
-  for (const dir of ["/workspace", "/home", "/etc", "/prompts", "/skills", "/var", "/tmp", "/pyodide-tmp", "/vfs"]) {
-    try { FS.mkdirTree(dir) } catch { /* ignore */ }
-  }
-  // Remove files that disappeared from the VFS snapshot.
-  for (const path of Array.from(mountedVfsHashes.keys())) {
-    if (!(path in snapshot)) {
-      try { FS.unlink(mapVfsToPy(path)) } catch { /* ignore */ }
-      mountedVfsHashes.delete(path)
-    }
-  }
-  let mountedTotal = 0
-  for (const hash of mountedVfsHashes.values()) mountedTotal += hash.length
-  for (const [vfsPath, b64] of Object.entries(snapshot)) {
-    if (mountedVfsHashes.get(vfsPath) === b64) continue
-    const decodedSize = Math.floor((b64.length * 3) / 4)
-    if (decodedSize > PY_MAX_MOUNT_FILE) {
-      warnings.push(`python: skipped ${vfsPath} (${decodedSize} bytes exceeds ${PY_MAX_MOUNT_FILE} byte mount limit)`)
-      continue
-    }
-    if (mountedTotal + b64.length > PY_MAX_MOUNT_TOTAL) {
-      warnings.push(`python: skipped ${vfsPath} (VFS mount budget ${PY_MAX_MOUNT_TOTAL} bytes exceeded)`)
-      continue
-    }
-    const target = mapVfsToPy(vfsPath)
-    const slash = target.lastIndexOf("/")
-    const parent = slash > 0 ? target.slice(0, slash) : "/"
-    try { FS.mkdirTree(parent) } catch { /* ignore */ }
+function runPythonCode(code: string, stdin: string, argvJSON: string, filename: string, filesJSON: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    let worker: Worker
     try {
-      FS.writeFile(target, b64ToBytes(b64))
-      mountedVfsHashes.set(vfsPath, b64)
-      mountedTotal += b64.length
+      worker = ensurePyWorker()
     } catch (err) {
-      warnings.push(`python: mount ${vfsPath} failed: ${err instanceof Error ? err.message : String(err)}`)
+      reject(err instanceof Error ? err : new Error(String(err)))
+      return
     }
-  }
-  return warnings
-}
-
-function collectVfsChanges(py: any, snapshot: Record<string, string>) {
-  const FS = py.FS
-  const files: Record<string, string> = {}
-  const warnings: string[] = []
-  const seen = new Set<string>()
-  const walk = (dir: string) => {
-    let entries: string[] = []
-    try { entries = FS.readdir(dir) } catch { return }
-    for (const name of entries) {
-      if (name === "." || name === "..") continue
-      const full = dir === "/" ? "/" + name : dir + "/" + name
-      if (pyodideHome && (full === pyodideHome || full.startsWith(pyodideHome + "/"))) continue
-      if (pyIsDir(FS, full)) {
-        walk(full)
-      } else {
-        const vfsPath = mapPyToVfs(full)
-        if (vfsPath === "/workspace" || vfsPath.startsWith("/workspace/") ||
-            vfsPath.startsWith("/home/") || vfsPath.startsWith("/etc/") ||
-            vfsPath.startsWith("/prompts/") || vfsPath.startsWith("/skills/") ||
-            vfsPath.startsWith("/var/") || vfsPath.startsWith("/tmp/")) {
-          seen.add(vfsPath)
-          try {
-            const st = FS.stat(full)
-            if (st.size > PY_MAX_SYNC_FILE) {
-              warnings.push(`python: not synced ${vfsPath} (${st.size} bytes exceeds ${PY_MAX_SYNC_FILE} byte sync limit)`)
-              continue
-            }
-            const bytes: Uint8Array = FS.readFile(full)
-            const b64 = bytesToB64(bytes)
-            if (snapshot[vfsPath] !== b64) files[vfsPath] = b64
-          } catch (err) {
-            warnings.push(`python: read ${vfsPath} failed: ${err instanceof Error ? err.message : String(err)}`)
-          }
-        }
-      }
-    }
-  }
-  for (const root of VFS_SCAN_ROOTS) walk(root)
-  const deleted: string[] = []
-  for (const path of Object.keys(snapshot)) {
-    if (!seen.has(path)) deleted.push(path)
-  }
-  return { files, deleted, warnings }
-}
-
-async function runPythonCode(code: string, stdin: string, argvJSON: string, filename: string, filesJSON: string) {
-  const py = await loadPyodideRuntime()
-  if (pyodideHome === null) {
-    try {
-      pyodideHome = String(py.runPython("import os; os.path.expanduser('~')"))
-    } catch {
-      pyodideHome = ""
-    }
-  }
-  let argv: string[] = []
-  try { argv = JSON.parse(argvJSON || "[]") } catch { argv = [] }
-  let snapshot: Record<string, string> = {}
-  try { snapshot = JSON.parse(filesJSON || "{}") } catch { snapshot = {} }
-  const mountWarnings = mountVfsIntoPyodide(py, snapshot)
-  const wrapper = `
-import sys, io, contextlib, traceback, os
-sys.argv = ${JSON.stringify(argv)}
-sys.stdin = io.StringIO(${JSON.stringify(stdin)})
-os.environ["NENE_VFS_TMP"] = "/tmp"
-os.environ["TMPDIR"] = "/pyodide-tmp"
-os.environ["TEMP"] = "/pyodide-tmp"
-os.environ["TMP"] = "/pyodide-tmp"
-try:
-    os.makedirs("/pyodide-tmp", exist_ok=True)
-except Exception:
-    pass
-try:
-    import tempfile
-    tempfile.tempdir = "/pyodide-tmp"
-except Exception:
-    pass
-try:
-    os.chdir("/workspace")
-except Exception:
-    pass
-_out = io.StringIO()
-_err = io.StringIO()
-_exit_code = 0
-with contextlib.redirect_stdout(_out), contextlib.redirect_stderr(_err):
-    try:
-        exec(compile(${JSON.stringify(code)}, ${JSON.stringify(filename || "<stdin>")}, "exec"), {"__name__": "__main__", "__file__": ${JSON.stringify(filename || "<stdin>")}})
-    except SystemExit as e:
-        if isinstance(e.code, int):
-            _exit_code = e.code
-        elif e.code is not None:
-            _err.write(str(e.code) + "\\n")
-            _exit_code = 1
-    except BaseException:
-        traceback.print_exc()
-        _exit_code = 1
-`
-  try {
-    await py.runPythonAsync(wrapper)
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    if (/out of memory|OOM|Cannot allocate|Aborted|memory access out of bounds|RuntimeError: memory|allocation failed/i.test(msg)) {
-      resetPyodideRuntime()
-      throw new Error(`Python 实例因内存不足已重置（OOM），请重试或缩小文件。原始错误: ${msg}`)
-    }
-    throw err
-  }
-  const stdout = String(py.runPython("_out.getvalue()"))
-  const stderr = String(py.runPython("_err.getvalue()"))
-  const exitCode = Number(py.runPython("_exit_code") || 0)
-  const changes = collectVfsChanges(py, snapshot)
-  const warnings = [...mountWarnings, ...changes.warnings]
-  const warningText = warnings.length ? warnings.join("\n") + "\n" : ""
-  return { stdout, stderr: stderr + warningText, exitCode, files: changes.files, deleted: changes.deleted }
+    const id = ++pySeq
+    pyPending.set(id, { resolve, reject })
+    worker.postMessage({ type: "run", id, code, stdin, argvJSON, filename, filesJSON })
+  })
 }
 
 function installHost() {
@@ -656,16 +440,29 @@ function installHost() {
       headers: req.headers || {},
       body: req.body || "",
     }
-    // Prefer the userscript bridge when it has answered our ping (avoids CORS preflight).
-    if (bridgeAvailable || document.documentElement.hasAttribute("data-nene-bridge")) {
-      markBridgeDetected()
+    // Prefer the dedicated MessagePort bridge when the handshake has succeeded.
+    if (isBridgeReady() && bridgeNetStart(id, normalized)) {
       activeRequests.set(id, { kind: "bridge" })
-      window.postMessage({ source: "nene-os", type: "net-start", id, req: normalized }, "*")
       return
     }
     const controller = new AbortController()
     activeRequests.set(id, { kind: "fetch", controller })
     void fetchStream(id, normalized, controller)
+  }
+  host.configKey = () => {
+    const keyName = "nene:config-key"
+    try {
+      let key = localStorage.getItem(keyName)
+      if (!key) {
+        const raw = new Uint8Array(32)
+        crypto.getRandomValues(raw)
+        key = bytesToB64(raw)
+        localStorage.setItem(keyName, key)
+      }
+      return key
+    } catch {
+      return ""
+    }
   }
   host.neneRenderTablePNG = renderTablePNG
   window.neneRenderTablePNG = renderTablePNG
@@ -674,7 +471,7 @@ function installHost() {
     if (!rec) return
     activeRequests.delete(id)
     if (rec.kind === "bridge") {
-      window.postMessage({ source: "nene-os", type: "net-abort", id }, "*")
+      bridgeNetAbort(id)
     } else {
       try { rec.controller?.abort() } catch { /* ignore */ }
     }
@@ -689,9 +486,7 @@ function installHost() {
     const streamType = payload.type
     emitEvent({ ...payload, stream_type: streamType, stream: payload, type: String(eventName) })
   }
-  installBridgeMessageListener()
-  if (document.documentElement.hasAttribute("data-nene-bridge")) markBridgeDetected()
-  pingBridge()
+  void initBridge()
   return host
 }
 
@@ -744,8 +539,8 @@ export async function bootWasm(): Promise<void> {
 }
 
 export function recheckBridge() {
-  pingBridge()
-  return bridgeAvailable || document.documentElement.hasAttribute("data-nene-bridge")
+  if (!isBridgeReady()) void recheckBridgeHandshake()
+  return isBridgeReady()
 }
 
 export function callJSON<T = unknown>(method: string, ...args: unknown[]): ApiResult<T> {

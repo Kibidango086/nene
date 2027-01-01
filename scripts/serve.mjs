@@ -38,6 +38,9 @@ const server = http.createServer((req, res) => {
   }
   const ext = path.extname(filePath)
   res.setHeader("Content-Type", mime[ext] || "application/octet-stream")
+  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' blob: data: https://cdn.jsdelivr.net https:; font-src 'self' data:; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'")
+  res.setHeader("X-Content-Type-Options", "nosniff")
+  res.setHeader("Referrer-Policy", "same-origin")
   res.setHeader("Cache-Control", "no-cache")
   fs.createReadStream(filePath).pipe(res)
 })

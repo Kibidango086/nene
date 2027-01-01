@@ -32,6 +32,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <meta name="nene-os" content="true" />
+        <meta httpEquiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' blob: data: https://cdn.jsdelivr.net https:; font-src 'self' data:; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'none'" />
         <style>{`html{background:#f4f4f6;color-scheme:light}html.dark{background:#1a1a1e;color-scheme:dark}`}</style>
         <script dangerouslySetInnerHTML={{ __html: themeBootstrap }} />
       </head>

@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from "motion/react"
 import { Brain, FolderOpen, Terminal, Menu, AlertCircle, Archive, ArchiveRestore, Network, Download, ExternalLink, RefreshCw, Cpu, Bell } from "lucide-react"
 import type { Config, ChatState, Message, Session, OSInfo, TimelineItem } from "@/lib/types"
 import { bootWasm, callJSON, callOS, onEvent, recheckBridge } from "@/lib/host"
+import { getBridgeInfo } from "@/lib/bridge"
 import { notify, notifyError } from "@/lib/notice"
 import { Sidebar } from "@/components/sidebar"
 import { ChatView } from "@/components/chat-view"
@@ -70,6 +71,7 @@ export function NeneApp() {
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [lang, setLangState] = React.useState<Lang>("zh")
   const [bridgeInstalled, setBridgeInstalled] = React.useState(false)
+  const [bridgeOutdated, setBridgeOutdated] = React.useState(false)
   const [bridgeBannerDismissed, setBridgeBannerDismissed] = React.useState(false)
   const tr = React.useCallback((key: string, vars?: Record<string, string | number>) => translate(lang, key, vars), [lang])
   const inputRef = React.useRef<HTMLTextAreaElement | null>(null)
@@ -204,7 +206,11 @@ export function NeneApp() {
         else notifyQueueRef.current.push(payload)
         return
       }
-      if (ev.type === "bridge") { setBridgeInstalled(Boolean(ev.installed)); return }
+      if (ev.type === "bridge") {
+        setBridgeInstalled(Boolean(ev.installed))
+        setBridgeOutdated(Boolean(ev.outdated))
+        return
+      }
       if (ev.type === "config" || ev.type === "runtime") { refresh() }
       if (ev.type === "sessions-updated") { setTimeout(() => { refreshChat(); refresh() }, 60) }
       if (ev.type === "outbound" && ev.channel === "os") {
@@ -435,7 +441,7 @@ export function NeneApp() {
   const handleRecheckBridge = () => {
     const now = recheckBridge()
     setBridgeInstalled(now)
-    setTimeout(() => setBridgeInstalled(recheckBridge()), 500)
+    setTimeout(() => { setBridgeInstalled(recheckBridge()); setBridgeOutdated(getBridgeInfo().outdated) }, 1500)
   }
 
   const downloadBridge = () => {
@@ -531,7 +537,7 @@ export function NeneApp() {
               </div>
 
               <AnimatePresence initial={false}>
-                {!bridgeInstalled && !bridgeBannerDismissed && (
+                {(!bridgeInstalled || bridgeOutdated) && !bridgeBannerDismissed && (
                   <motion.div
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: "auto" }}
@@ -544,17 +550,25 @@ export function NeneApp() {
                         <Network className="size-4" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-[12.5px] font-medium text-foreground">{tr("bridge.missingTitle")}</div>
-                        <div className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground">{tr("bridge.missingDesc")}</div>
-                        <div className="mt-1 text-[11px] leading-[1.45] text-muted-foreground">{tr("bridge.steps")}</div>
+                        <div className="text-[12.5px] font-medium text-foreground">
+                          {tr(bridgeOutdated ? "bridge.outdatedTitle" : "bridge.missingTitle")}
+                        </div>
+                        <div className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground">
+                          {tr(bridgeOutdated ? "bridge.outdatedDesc" : "bridge.missingDesc")}
+                        </div>
+                        {!bridgeOutdated && (
+                          <div className="mt-1 text-[11px] leading-[1.45] text-muted-foreground">{tr("bridge.steps")}</div>
+                        )}
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <HaloButton variant="primary" size="sm" onClick={downloadBridge} className="h-[28px]">
-                          <Download className="size-3.5" /> {tr("bridge.install")}
+                          <Download className="size-3.5" /> {tr(bridgeOutdated ? "bridge.update" : "bridge.install")}
                         </HaloButton>
-                        <HaloButton variant="outline" size="sm" onClick={() => window.open("https://www.tampermonkey.net/", "_blank", "noopener")} className="h-[28px]">
-                          <ExternalLink className="size-3.5" /> {tr("bridge.tampermonkey")}
-                        </HaloButton>
+                        {!bridgeOutdated && (
+                          <HaloButton variant="outline" size="sm" onClick={() => window.open("https://www.tampermonkey.net/", "_blank", "noopener")} className="h-[28px]">
+                            <ExternalLink className="size-3.5" /> {tr("bridge.tampermonkey")}
+                          </HaloButton>
+                        )}
                         <HaloButton variant="ghost" size="sm" onClick={handleRecheckBridge} className="h-[28px]">
                           <RefreshCw className="size-3.5" /> {tr("bridge.recheck")}
                         </HaloButton>

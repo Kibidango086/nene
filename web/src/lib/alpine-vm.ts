@@ -1,5 +1,7 @@
 "use client"
 
+import { bridgeFetchBinary, isBridgeReady } from "./bridge"
+
 export type AlpineStatus = "idle" | "booting" | "running" | "hibernated" | "error"
 type StatusListener = (status: AlpineStatus, detail?: string) => void
 
@@ -92,114 +94,11 @@ function onSerialByte(b: number) {
   }
 }
 
-interface PendingBridge {
-  resolve: (res: { status: number; headers: Record<string, string | string[]>; bytes: Uint8Array }) => void
-  reject: (err: Error) => void
-  status: number
-  headers: Record<string, string | string[]>
-  chunks: Uint8Array[]
-  timer: ReturnType<typeof setTimeout>
-}
-const bridgePending = new Map<string, PendingBridge>()
-let bridgeSeq = 0
-let bridgeListenerInstalled = false
-
-function installV86NetworkBridge() {
-  if (bridgeListenerInstalled) return
-  bridgeListenerInstalled = true
-  window.addEventListener("message", (ev) => {
-    const d = ev.data as Record<string, unknown> | null
-    if (!d || d.source !== "nene-bridge") return
-    const id = d.id != null ? String(d.id) : ""
-    if (!id.startsWith("v86-")) return
-    const pending = bridgePending.get(id)
-    if (!pending) return
-    const type = String(d.type || "")
-    if (type === "net-headers") {
-      pending.status = Number(d.status || 0)
-      pending.headers = (d.headers as Record<string, string | string[]>) || {}
-      return
-    }
-    if (type === "net-chunk") {
-      if (typeof d.data === "string" && d.data) {
-        try { pending.chunks.push(b64ToBytes(d.data)) } catch { /* ignore */ }
-      }
-      return
-    }
-    if (type === "net-end") {
-      clearTimeout(pending.timer)
-      bridgePending.delete(id)
-      const total = pending.chunks.reduce((n, c) => n + c.length, 0)
-      const out = new Uint8Array(total)
-      let off = 0
-      for (const c of pending.chunks) { out.set(c, off); off += c.length }
-      pending.resolve({ status: pending.status, headers: pending.headers, bytes: out })
-      return
-    }
-    if (type === "net-error") {
-      clearTimeout(pending.timer)
-      bridgePending.delete(id)
-      pending.reject(new Error(String(d.error || "network error")))
-    }
-  })
-}
-
-function b64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64.replace(/\s+/g, ""))
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
 function bytesToB64(bytes: Uint8Array): string {
   let bin = ""
   const chunk = 0x8000
   for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
   return btoa(bin)
-}
-
-function bridgeInstalled(): boolean {
-  return typeof document !== "undefined" && (document.documentElement.hasAttribute("data-nene-bridge") || !!(window as unknown as Record<string, unknown>).neneBridgeRequest)
-}
-
-function bridgeFetchViaUserscript(url: string, options: RequestInit = {}): Promise<{ status: number; headers: Record<string, string | string[]>; bytes: Uint8Array }> {
-  installV86NetworkBridge()
-  return new Promise((resolve, reject) => {
-    const id = `v86-${++bridgeSeq}`
-    const timer = setTimeout(() => {
-      bridgePending.delete(id)
-      reject(new Error("userscript network bridge timed out"))
-    }, 60000)
-    bridgePending.set(id, { resolve, reject, status: 0, headers: {}, chunks: [], timer })
-    const headers: Record<string, string> = {}
-    if (options.headers instanceof Headers) {
-      options.headers.forEach((v, k) => { headers[k] = v })
-    } else if (options.headers && typeof options.headers === "object") {
-      for (const [k, v] of Object.entries(options.headers as Record<string, string>)) headers[k] = String(v)
-    }
-    let bodyB64 = ""
-    if (options.body instanceof Uint8Array) bodyB64 = bytesToB64(options.body)
-    else if (options.body instanceof ArrayBuffer) bodyB64 = bytesToB64(new Uint8Array(options.body))
-    else if (typeof options.body === "string") bodyB64 = bytesToB64(new TextEncoder().encode(options.body))
-    try {
-      window.postMessage({
-        source: "nene-os",
-        type: "net-start",
-        id,
-        req: {
-          url,
-          method: String(options.method || "GET").toUpperCase(),
-          headers,
-          body: bodyB64,
-          binary: true,
-        },
-      }, "*")
-    } catch (err) {
-      clearTimeout(timer)
-      bridgePending.delete(id)
-      reject(err instanceof Error ? err : new Error(String(err)))
-    }
-  })
 }
 
 function makeFetchResponse(url: string, result: { status: number; headers: Record<string, string | string[]>; bytes: Uint8Array }): Response {
@@ -230,9 +129,19 @@ function makeFetchResponse(url: string, result: { status: number; headers: Recor
 
 const bridgeAwareFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-  if (bridgeInstalled()) {
+  if (isBridgeReady()) {
     try {
-      return makeFetchResponse(url, await bridgeFetchViaUserscript(url, init))
+      const headers: Record<string, string> = {}
+      if (init?.headers instanceof Headers) init.headers.forEach((v, k) => { headers[k] = v })
+      else if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) headers[k] = String(v)
+      }
+      let bodyB64 = ""
+      if (init?.body instanceof Uint8Array) bodyB64 = bytesToB64(init.body)
+      else if (init?.body instanceof ArrayBuffer) bodyB64 = bytesToB64(new Uint8Array(init.body))
+      else if (typeof init?.body === "string") bodyB64 = bytesToB64(new TextEncoder().encode(init.body))
+      const result = await bridgeFetchBinary(url, String(init?.method || "GET").toUpperCase(), headers, bodyB64)
+      return makeFetchResponse(url, result)
     } catch {
       /* fall back to native fetch below */
     }
@@ -240,8 +149,8 @@ const bridgeAwareFetch = async (input: RequestInfo | URL, init?: RequestInit): P
   try {
     return await fetch(input, init)
   } catch (err) {
-    if (!bridgeInstalled()) throw err
-    return makeFetchResponse(url, await bridgeFetchViaUserscript(url, init))
+    if (!isBridgeReady()) throw err
+    throw err
   }
 }
 
@@ -640,6 +549,9 @@ export function runAlpineCommand(command: string, timeoutMs = DEFAULT_CMD_TIMEOU
 }
 
 export function runAlpineBinaryFile(data: Uint8Array, name: string, args: string[], timeoutMs = 60000): Promise<AlpineRunResult> {
+  if (data.length > 8 * 1024 * 1024) {
+    return Promise.resolve({ stdout: "", stderr: `linux: binary is ${data.length} bytes, exceeds ${8 * 1024 * 1024} byte limit\n`, exitCode: 1 })
+  }
   return queueTask(async () => {
     await ensureVM()
     const inWarnings = await syncVFSIntoVM()

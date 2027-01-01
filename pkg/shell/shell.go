@@ -5,7 +5,9 @@ package shell
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2230,9 +2232,92 @@ func (s *Shell) cmdPython(ctx context.Context, args []string, stdin string) (str
 	return res.Stdout, res.Stderr, res.ExitCode
 }
 
+const (
+	lklMaxBinaryBytes = 8 * 1024 * 1024
+	lklWhitelistPath  = "/etc/nene-linux-whitelist.json"
+	lklAuditLogPath   = "/workspace/.nene/linux-audit.log"
+)
+
+func (s *Shell) readLKLWhitelist() []string {
+	data, err := s.fs.ReadFile(lklWhitelistPath)
+	if err != nil {
+		return nil
+	}
+	var obj struct {
+		Allowed []string `json:"allowed_sha256"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		return obj.Allowed
+	}
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		return arr
+	}
+	return nil
+}
+
+func (s *Shell) lklHashAllowed(hash string) bool {
+	for _, h := range s.readLKLWhitelist() {
+		if strings.EqualFold(h, hash) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Shell) appendLKLAudit(action, path, hash string, size int, status string) {
+	entry := map[string]any{
+		"ts":     time.Now().UTC().Format(time.RFC3339Nano),
+		"action": action,
+		"path":   path,
+		"sha256": hash,
+		"size":   size,
+		"status": status,
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = s.fs.AppendFile(lklAuditLogPath, append(line, '\n'))
+}
+
 func (s *Shell) cmdLinux(ctx context.Context, args []string, stdin string) (string, string, int) {
 	if len(args) == 0 {
 		return "LKL (Alpine Linux 3.25.1 VM, Linux 7.3.9, v86, network, lazy load + hibernate)\nUsage: linux 'command [args]'\n       linux --file /workspace/program [args...]\n", "", 0
+	}
+	if args[0] == "--allow" || args[0] == "--trust" {
+		if len(args) < 2 {
+			return "", "linux: --allow requires a VFS path\n", 2
+		}
+		path := s.resolve(args[1])
+		data, err := s.fs.ReadFile(path)
+		if err != nil {
+			return "", "linux: " + args[1] + ": " + err.Error() + "\n", 1
+		}
+		if strings.HasSuffix(strings.ToLower(path), ".b64") {
+			if decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data))); decErr == nil {
+				data = decoded
+			}
+		}
+		sum := sha256.Sum256(data)
+		hash := hex.EncodeToString(sum[:])
+		list := s.readLKLWhitelist()
+		found := false
+		for _, h := range list {
+			if strings.EqualFold(h, hash) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, hash)
+			raw, _ := json.MarshalIndent(map[string]any{"allowed_sha256": list}, "", "  ")
+			if err := s.fs.WriteFile(lklWhitelistPath, append(raw, '\n')); err != nil {
+				return "", "linux: write whitelist: " + err.Error() + "\n", 1
+			}
+		}
+		s.appendLKLAudit("whitelist", path, hash, len(data), "allowed")
+		return fmt.Sprintf("whitelisted %s\nsha256=%s\nsize=%d\n", path, hash, len(data)), "", 0
 	}
 	if args[0] == "--file" || args[0] == "-f" {
 		if len(args) < 2 {
@@ -2248,6 +2333,17 @@ func (s *Shell) cmdLinux(ctx context.Context, args []string, stdin string) (stri
 				data = decoded
 			}
 		}
+		if len(data) > lklMaxBinaryBytes {
+			msg := fmt.Sprintf("linux: binary is %d bytes, exceeds %d byte limit\n", len(data), lklMaxBinaryBytes)
+			s.appendLKLAudit("run", path, "", len(data), "rejected:too-large")
+			return "", msg, 1
+		}
+		sum := sha256.Sum256(data)
+		hash := hex.EncodeToString(sum[:])
+		if !s.lklHashAllowed(hash) {
+			s.appendLKLAudit("run", path, hash, len(data), "rejected:not-whitelisted")
+			return "", fmt.Sprintf("linux: binary hash is not whitelisted\nsha256=%s\nRun: linux --allow %s\n", hash, args[1]), 1
+		}
 		name := path[strings.LastIndex(path, "/")+1:]
 		name = strings.TrimSuffix(name, ".b64")
 		if name == "" {
@@ -2258,6 +2354,11 @@ func (s *Shell) cmdLinux(ctx context.Context, args []string, stdin string) (stri
 		if err != nil && res.Stderr == "" {
 			res.Stderr = "linux: " + err.Error() + "\n"
 		}
+		status := "ok"
+		if err != nil || res.ExitCode != 0 {
+			status = fmt.Sprintf("failed:exit=%d", res.ExitCode)
+		}
+		s.appendLKLAudit("run", path, hash, len(data), status)
 		return res.Stdout, res.Stderr, res.ExitCode
 	}
 	cmd := args[0]

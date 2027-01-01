@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Nene Network Bridge
-// @namespace    https://nene.os/bridge
-// @version      3.0.0
-// @description  Bridges Nene (WebAssembly) network requests through GM_xmlhttpRequest so the micro OS can reach the internet despite browser CORS.
+// @namespace    https://nene.kibidango.top/bridge
+// @version      4.0.0
+// @description  Bridges Nene network requests through GM_xmlhttpRequest over a dedicated MessagePort handshake.
 // @author       Nene
-// @match        *://*/*
-// @match        file:///*
+// @match        https://nene.kibidango.top/*
+// @match        http://localhost:8080/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @connect      *
@@ -16,23 +16,20 @@
 (function () {
   "use strict";
 
-  // Only activate on Nene pages (index.html declares <meta name="nene-os" content="true">).
-  function isNenePage() {
-    return !!document.querySelector('meta[name="nene-os"]');
-  }
+  const ALLOWED_ORIGINS = new Set([
+    "https://nene.kibidango.top",
+    "http://localhost:8080",
+  ]);
 
-  function markBridge() {
-    if (!isNenePage()) return false;
-    try {
-      document.documentElement.setAttribute("data-nene-bridge", "3.0");
-    } catch {
-      /* ignore */
-    }
-    return true;
-  }
+  // The userscript only runs on @match origins, and additionally verifies the
+  // exact origin. The page's <meta> tag is never treated as a credential.
+  if (!ALLOWED_ORIGINS.has(location.origin)) return;
+
+  let pagePort = null;
 
   function post(type, payload) {
-    window.postMessage(Object.assign({ source: "nene-bridge", type }, payload || {}), "*");
+    if (!pagePort) return;
+    pagePort.postMessage(Object.assign({ source: "nene-bridge", type }, payload || {}));
   }
 
   function b64ToBytes(b64) {
@@ -162,15 +159,9 @@
     }
   }
 
-  window.addEventListener("message", (ev) => {
+  function handlePortMessage(ev) {
     const d = ev.data;
     if (!d || d.source !== "nene-os") return;
-    if (!isNenePage()) return;
-    if (d.type === "ping") {
-      markBridge();
-      post("pong", {});
-      return;
-    }
     if (d.type === "net-start" && d.id && d.req) {
       sendRequest(d.id, d.req);
       return;
@@ -186,11 +177,25 @@
       }
       active.delete(d.id);
     }
-  });
+  }
 
-  // Announce availability once the page is ready.
-  window.addEventListener("DOMContentLoaded", () => {
-    if (markBridge()) post("pong", {});
+  window.addEventListener("message", (ev) => {
+    // Verify source window and exact origin before accepting the handshake.
+    if (ev.source !== window) return;
+    if (ev.origin !== location.origin) return;
+    if (!ALLOWED_ORIGINS.has(ev.origin)) return;
+    const d = ev.data;
+    if (!d || d.source !== "nene-os" || d.type !== "handshake") return;
+    if (typeof d.nonce !== "string" || d.nonce.length < 16) return;
+    if (!ev.ports || ev.ports.length !== 1) return;
+    const port = ev.ports[0];
+    if (!port) return;
+    if (pagePort) {
+      try { pagePort.onmessage = null; pagePort.close(); } catch { /* ignore */ }
+    }
+    pagePort = port;
+    pagePort.onmessage = handlePortMessage;
+    if (typeof pagePort.start === "function") pagePort.start();
+    post("pong", { nonce: d.nonce, version: "4.0", origin: location.origin });
   });
-  markBridge();
 })();
