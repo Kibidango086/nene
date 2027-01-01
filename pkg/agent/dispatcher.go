@@ -580,7 +580,7 @@ func (d *Dispatcher) cmdSessions(ctx context.Context, msg bus.InboundMessage) {
 		if r.Archived {
 			status = " [archived]"
 		}
-		fmt.Fprintf(&sb, "%d. %s%s\n   id: %s · model: %s · updated: %s\n",
+		fmt.Fprintf(&sb, "%d. %s%s\n   id: %s / model: %s / updated: %s\n",
 			i+1, title, status, r.ID[:min(8, len(r.ID))], r.Model, r.UpdatedAt.Local().Format("2006-01-02 15:04"))
 	}
 	sb.WriteString("\nUse /resume <number|id> to switch.")

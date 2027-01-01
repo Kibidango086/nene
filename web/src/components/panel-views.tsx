@@ -5,7 +5,7 @@ import { Brain, Search, Plus, Trash2, Archive, ArchiveRestore, Moon, Folder, Fol
 import type { FileEntry, LogEntry, MemoryItem, MemoryStats } from "@/lib/types"
 import { callOS, callJSON } from "@/lib/host"
 import { uploadFileToVFS, downloadVFSFile } from "@/lib/files"
-import { getLKLStatus, hibernateLKL, isLKLCrossOriginIsolated, resetLKL, runLKLCommand, subscribeLKLStatus, type LKLStatus } from "@/lib/lkl"
+import { getAlpineStatus, hibernateAlpine, resetAlpine, runAlpineCommand, subscribeAlpineStatus, type AlpineStatus } from "@/lib/alpine-vm"
 import { notify, notifyError } from "@/lib/notice"
 import { HaloCard } from "@/components/ui/halo-card"
 import { HaloInput } from "@/components/ui/halo-input"
@@ -307,7 +307,7 @@ export function FilesView({ onBack }: { onBack: () => void }) {
     for (const file of Array.from(files)) {
       try {
         const up = await uploadFileToVFS(file, path)
-        notify(t("files.uploadDone", { name: up.name }), up.binary ? `${up.mentionPath} · ${up.base64Path}` : up.path, "success")
+        notify(t("files.uploadDone", { name: up.name }), up.binary ? `${up.mentionPath} / ${up.base64Path}` : up.path, "success")
       } catch (err) {
         notifyError(t("files.uploadFailed"), err instanceof Error ? err.message : file.name)
       }
@@ -494,7 +494,7 @@ export function FilesView({ onBack }: { onBack: () => void }) {
                               <div className="min-w-0 flex-1">
                                 <div className="truncate text-[12.5px] font-medium text-foreground">{name}</div>
                                 <div className="mt-0.5 text-[10.5px] text-muted-foreground">
-                                  {isDir ? t("files.folder") : fmtSize(e.size)}{e.mod_time ? ` · ${String(e.mod_time).slice(0, 10)}` : ""}
+                                  {isDir ? t("files.folder") : fmtSize(e.size)}{e.mod_time ? ` / ${String(e.mod_time).slice(0, 10)}` : ""}
                                 </div>
                               </div>
                             </HaloButton>
@@ -591,22 +591,22 @@ export function LogsView({ onBack }: { onBack: () => void }) {
 
 export function LinuxView({ onBack }: { onBack: () => void }) {
   const { t } = useI18n()
-  const initial = getLKLStatus()
-  const [status, setStatus] = React.useState<LKLStatus>(initial.status)
+  const initial = getAlpineStatus()
+  const [status, setStatus] = React.useState<AlpineStatus>(initial.status)
   const [detail, setDetail] = React.useState(initial.detail)
   const [kernelVersion, setKernelVersion] = React.useState(initial.kernelVersion)
-  const [output, setOutput] = React.useState<string[]>(["> LKL Linux kernel console", "> Run `linux 'command'` from the shell tool or type below."])
+  const [output, setOutput] = React.useState<string[]>(["> LKL console", "> Run `linux 'command'` from the shell tool or type below."])
   const [input, setInput] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const endRef = React.useRef<HTMLDivElement | null>(null)
   const inputRef = React.useRef<HTMLInputElement | null>(null)
-  const isolated = isLKLCrossOriginIsolated()
+  
 
   React.useEffect(() => {
-    const off = subscribeLKLStatus((st, d) => {
+    const off = subscribeAlpineStatus((st, d) => {
       setStatus(st)
       setDetail(d || "")
-      const info = getLKLStatus()
+      const info = getAlpineStatus()
       setKernelVersion(info.kernelVersion)
     })
     return off
@@ -619,8 +619,8 @@ export function LinuxView({ onBack }: { onBack: () => void }) {
   const wake = async () => {
     setBusy(true)
     try {
-      const r = await runLKLCommand("uname -a")
-      const info = getLKLStatus()
+      const r = await runAlpineCommand("uname -a")
+      const info = getAlpineStatus()
       setKernelVersion(info.kernelVersion)
       setStatus(info.status)
       const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n")
@@ -639,10 +639,10 @@ export function LinuxView({ onBack }: { onBack: () => void }) {
     setOutput((prev) => [...prev, `$ ${line}`])
     setBusy(true)
     try {
-      const r = await runLKLCommand(line)
+      const r = await runAlpineCommand(line)
       const text = [r.stdout, r.stderr].filter((x) => x && x.trim()).join("\n").trimEnd()
       setOutput((prev) => [...prev, text + (r.exitCode ? `\n[exit ${r.exitCode}]` : "")])
-      const info = getLKLStatus()
+      const info = getAlpineStatus()
       setStatus(info.status)
       setKernelVersion(info.kernelVersion)
     } catch (e) {
@@ -655,13 +655,13 @@ export function LinuxView({ onBack }: { onBack: () => void }) {
 
   const hibernate = async () => {
     setBusy(true)
-    try { await hibernateLKL(); setOutput((prev) => [...prev, "> Kernel hibernated (filesystem snapshot saved, WASM shut down)."]) }
-    finally { setBusy(false); setStatus(getLKLStatus().status) }
+    try { await hibernateAlpine(); setOutput((prev) => [...prev, "> Kernel hibernated (filesystem snapshot saved, WASM shut down)."]) }
+    finally { setBusy(false); setStatus(getAlpineStatus().status) }
   }
 
   const reset = async () => {
     setBusy(true)
-    try { await resetLKL(); setOutput(["> LKL kernel reset; snapshot discarded."]); setStatus("idle"); setKernelVersion("") }
+    try { await resetAlpine(); setOutput(["> LKL VM reset; snapshot discarded."]); setStatus("idle"); setKernelVersion("") }
     finally { setBusy(false) }
   }
 
@@ -686,7 +686,6 @@ export function LinuxView({ onBack }: { onBack: () => void }) {
               {t("linux.hint")}
               {kernelVersion && <span className="ml-2 font-mono text-[11px] text-foreground/80">{t("linux.kernel")}: {kernelVersion}</span>}
             </div>
-            {!isolated && <div className="w-full text-[11.5px] text-destructive">{t("linux.noIsolation")}</div>}
             {status !== "running" && (
               <HaloButton variant="primary" size="sm" onClick={wake} isLoading={busy} loadingText={t("linux.booting")} className="h-[30px]">
                 <Play className="size-3.5" /> {t("linux.boot")}

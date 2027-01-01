@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Local static server for web/out with the COOP/COEP headers LKL requires
-// (SharedArrayBuffer) and correct WASM MIME types.
+// Local static server for web/out serving the Alpine VM and WASM assets with
+// correct MIME types.
 import http from "node:http"
 import fs from "node:fs"
 import path from "node:path"
@@ -38,11 +38,9 @@ const server = http.createServer((req, res) => {
   }
   const ext = path.extname(filePath)
   res.setHeader("Content-Type", mime[ext] || "application/octet-stream")
-  res.setHeader("Cross-Origin-Opener-Policy", "same-origin")
-  res.setHeader("Cross-Origin-Embedder-Policy", "credentialless")
   res.setHeader("Cache-Control", "no-cache")
   fs.createReadStream(filePath).pipe(res)
 })
 server.listen(port, () => {
-  console.log(`Nene: http://localhost:${port} (COOP/COEP enabled for LKL)`)
+  console.log(`Nene: http://localhost:${port} (Alpine VM assets served)`)
 })

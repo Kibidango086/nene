@@ -50,7 +50,7 @@ export function SelectControl({ value, onValueChange, options, placeholder = "Se
       <HaloSelectContent className="min-w-[180px]">
         {options.map((o, i) => (
           <HaloSelectItem key={o.value} value={o.value} index={i}>
-            {o.sublabel ? `${o.label} · ${o.sublabel}` : o.label}
+            {o.sublabel ? `${o.label} / ${o.sublabel}` : o.label}
           </HaloSelectItem>
         ))}
       </HaloSelectContent>

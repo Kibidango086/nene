@@ -9,7 +9,7 @@ The browser interface is a single personal workspace with sections for chat, mem
 ```bash
 ./scripts/build.sh
 ./scripts/serve.sh 8080
-# scripts/serve.sh serves web/out with the COOP/COEP headers LKL requires
+# scripts/serve.sh serves web/out
 ```
 
 Open http://localhost:8080.
@@ -27,7 +27,7 @@ The frontend is a static Next.js export in `web/`, and the prebuilt WebAssembly 
 3. If you instead set the Vercel Root Directory to `web`, `web/vercel.json` provides the same configuration for that directory.
 4. Deploy. No environment variables or serverless functions are required.
 
-The root `vercel.json` sets the `application/wasm` MIME type, revalidation headers for `nene.wasm`, `wasm_exec.js` and `lkl/lkl.wasm`, and the `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: credentialless` headers required for `SharedArrayBuffer` (LKL kernel threads). The frontend also appends a build-time content hash (`?v=<wasm hash>`) when loading the WASM runtime so browsers never keep a stale kernel after a new deployment.
+The root `vercel.json` sets the `application/wasm` MIME type, revalidation headers for `nene.wasm`, `wasm_exec.js` and `v86/v86.wasm`, and `application/wasm` for `/v86/v86.wasm`. The frontend also appends a build-time content hash (`?v=<wasm hash>`) when loading the WASM runtime so browsers never keep a stale kernel after a new deployment.
 
 ## Networking
 

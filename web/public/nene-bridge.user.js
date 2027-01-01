@@ -105,19 +105,38 @@
     }
 
     const data = req.body ? decodeBody(req.body) : undefined;
+    const binary = !!req.binary;
     const details = {
       method: (req.method || "GET").toUpperCase(),
       url: req.url,
       headers: req.headers || {},
       data,
       timeout: 0,
+      responseType: binary ? "arraybuffer" : undefined,
       onprogress(resp) {
+        if (binary) return;
         if (!headersSent && (resp.status || resp.responseText)) sendHeaders(resp);
         sendTextDelta(resp);
       },
       onload(resp) {
         sendHeaders(resp);
-        sendTextDelta(resp);
+        if (binary) {
+          try {
+            const raw = resp.response;
+            let bytes;
+            if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
+            else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+            else if (typeof raw === "string") bytes = new TextEncoder().encode(raw);
+            else bytes = new Uint8Array(0);
+            post("net-chunk", { id, data: bytesToB64(bytes) });
+          } catch (err) {
+            post("net-error", { id, error: String(err && err.message ? err.message : err) });
+            active.delete(id);
+            return;
+          }
+        } else {
+          sendTextDelta(resp);
+        }
         post("net-end", { id });
         active.delete(id);
       },

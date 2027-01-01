@@ -1,6 +1,6 @@
 "use client"
 import type { ApiResult } from "./types"
-import { runLKLBinaryFile, runLKLCommand, getLKLStatus } from "./lkl"
+import { runAlpineBinaryFile, runAlpineCommand } from "./alpine-vm"
 
 declare global {
   interface Window {
@@ -625,7 +625,7 @@ function installHost() {
   host.runLinux = (id: string, command: string, timeoutMs: number) => {
     void (async () => {
       try {
-        const res = await runLKLCommand(command, timeoutMs || undefined)
+        const res = await runAlpineCommand(command, timeoutMs || undefined)
         window.neneLinuxOnResult?.(id, JSON.stringify({ ok: true, ...res }))
       } catch (e) {
         window.neneLinuxOnResult?.(id, JSON.stringify({ ok: false, error: e instanceof Error ? e.message : String(e) }))
@@ -640,7 +640,7 @@ function installHost() {
         const bin = atob(b64Data || "")
         const bytes = new Uint8Array(bin.length)
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-        const res = await runLKLBinaryFile(bytes, name, argv)
+        const res = await runAlpineBinaryFile(bytes, name, argv)
         window.neneLinuxOnResult?.(id, JSON.stringify({ ok: true, ...res }))
       } catch (e) {
         window.neneLinuxOnResult?.(id, JSON.stringify({ ok: false, error: e instanceof Error ? e.message : String(e) }))

@@ -166,7 +166,7 @@ export function Composer({ value, onChange, onSubmit, onStop, busy, modelOptions
               >
                 <FileText className="size-3 opacity-60" />
                 <span className="max-w-[160px] truncate">{a.name}</span>
-                <span className="text-[10px] text-muted-foreground">{a.size < 1024 ? `${a.size} B` : `${(a.size / 1024).toFixed(a.size < 10240 ? 1 : 0)} KB`}{a.binary ? " · bin" : ""}</span>
+                <span className="text-[10px] text-muted-foreground">{a.size < 1024 ? `${a.size} B` : `${(a.size / 1024).toFixed(a.size < 10240 ? 1 : 0)} KB`}{a.binary ? " / bin" : ""}</span>
                 <HaloButton
                   variant="ghost"
                   size="icon"
@@ -194,7 +194,7 @@ export function Composer({ value, onChange, onSubmit, onStop, busy, modelOptions
             size="icon"
             className="size-[26px] rounded-full [&_svg]:size-[14px]"
             aria-label={t("composer.attach")}
-            title={`${t("composer.attach")} · ${t("composer.attachHint")}`}
+            title={`${t("composer.attach")} / ${t("composer.attachHint")}`}
             onClick={() => fileRef.current?.click()}
           >
             <Paperclip />

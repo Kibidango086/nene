@@ -56,5 +56,5 @@ npm run build
 
 echo
 echo "Nene built into web/out"
-echo "Serve it with: ./scripts/serve.sh 8080 (sets COOP/COEP headers for LKL)"
+echo "Serve it with: ./scripts/serve.sh 8080"
 echo "Then open http://localhost:8080 and install userscript/nene-bridge.user.js in Tampermonkey."

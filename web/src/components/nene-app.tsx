@@ -402,7 +402,7 @@ export function NeneApp() {
   const activeSession = sessions.find((s) => s.id === activeId)
   const title = activeId ? (activeSession?.title || chat.session?.title || tr("sidebar.newChat")) : "Nene"
   const meta = activeId && messages.length > 0
-    ? `${tr("topbar.messages", { count: messages.length })} · ${chat.provider || config?.default_provider || ""}/${chat.model || config?.default_model || ""}`
+    ? `${tr("topbar.messages", { count: messages.length })} / ${chat.provider || config?.default_provider || ""}/${chat.model || config?.default_model || ""}`
     : tr("app.personalAgent")
 
   const toolsDisabled: string[] = React.useMemo(() => {

@@ -2062,7 +2062,7 @@ func shellCapabilities() map[string]any {
 		{"name": "help", "usage": "help [--json]", "flags": []string{"--json", "-j"}},
 		{"name": "python", "usage": "python [-c CODE | script.py | -] [args...]", "flags": []string{"-c", "-V", "--version"}, "runtime": "Pyodide CPython WebAssembly (official)"},
 		{"name": "python3", "usage": "python3 [-c CODE | script.py | -] [args...]", "flags": []string{"-c", "-V", "--version"}, "runtime": "Pyodide CPython WebAssembly (official)"},
-		{"name": "linux", "usage": "linux 'command' | linux --file /workspace/program.wasm [args...]", "flags": []string{"--file", "-f"}, "runtime": "LKL (Linux kernel library) compiled to WebAssembly, lazy loaded with hibernate snapshot", "note": "real Linux VFS/procfs via LKL; built-in shell userland and wasm-native ELF programs; x86 ELF needs an emulator and is reported as unsupported"},
+		{"name": "linux", "usage": "linux 'command' | linux --file /workspace/program [args...]", "flags": []string{"--file", "-f"}, "runtime": "LKL: Alpine Linux 3.25.1 (Linux 7.3.9, BusyBox, apk, network) in a lazy-loaded v86 VM with hibernate snapshots", "note": "real Alpine shell/userland, network (v86 fetch backend + userscript bridge) and x86 Linux binaries; /workspace is shared via 9p and synced with the Nene VFS; use only when the micro shell/python cannot do the job"},
 		{"name": "curl", "usage": "curl [-s] [-X METHOD] [-H HEADER] [-d DATA] [-o FILE] URL", "flags": []string{"-s", "-X", "-H", "-d", "-o"}},
 		{"name": "wget", "usage": "wget [-O FILE] URL", "flags": []string{"-O"}},
 		{"name": "echo", "usage": "echo [-n] text...", "flags": []string{"-n"}},
@@ -2125,7 +2125,7 @@ func (s *Shell) cmdHelp(_ context.Context, args []string, _ string) (string, str
   file:   ls cat head tail wc grep find mkdir touch rm cp mv stat du tree tee
           basename dirname realpath pwd cd tar diff
   text:   echo printf sort uniq cut tr sed seq rev awk json jq
-  lkl:    linux (LKL Linux kernel library in WebAssembly: shell commands and wasm-native programs)
+  lkl:    linux (LKL: real Alpine Linux 3.25 VM via v86: BusyBox/apk, network, Linux binaries; lazy load + hibernate)
   system: env printenv export unset which uname whoami id hostname date uptime df ps quota
           sleep true false clear test [ help
   net:    curl wget
@@ -2232,7 +2232,7 @@ func (s *Shell) cmdPython(ctx context.Context, args []string, stdin string) (str
 
 func (s *Shell) cmdLinux(ctx context.Context, args []string, stdin string) (string, string, int) {
 	if len(args) == 0 {
-		return "LKL Linux (Linux kernel library in WebAssembly)\nUsage: linux 'command [args]'\n       linux --file /workspace/program.wasm [args...]\n", "", 0
+		return "LKL (Alpine Linux 3.25.1 VM, Linux 7.3.9, v86, network, lazy load + hibernate)\nUsage: linux 'command [args]'\n       linux --file /workspace/program [args...]\n", "", 0
 	}
 	if args[0] == "--file" || args[0] == "-f" {
 		if len(args) < 2 {

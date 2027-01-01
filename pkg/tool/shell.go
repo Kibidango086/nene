@@ -49,7 +49,7 @@ func (t *ShellTool) Description() string {
 		"uptime, df, ps, sleep, test, curl, wget, help, json, jq, awk, diff, tar, quota, python, python3; " +
 		"plus pipes |, redirection > >> <, chaining ; && ||, $VAR, $(command) substitution, $((arithmetic)) expansion and globs. " +
 		"Run `help --json` for a machine-readable capability manifest with flags and limits (max_file_bytes=67108864 on the user disk, max_system_file_bytes=8388608, max_user_disk_bytes=536870912, append via >>). " +
-		"Python runs on the official Pyodide CPython WebAssembly runtime in the browser. Prefer the micro-system shell commands and python first. Only use the `linux` command (LKL Linux kernel library, lazy-loaded WebAssembly with hibernate snapshots) when the task genuinely requires Linux kernel behavior or wasm-native ELF programs that the micro shell/python cannot handle; do not call it for ordinary file/text work. " +
+		"Python runs on the official Pyodide CPython WebAssembly runtime in the browser. Prefer the micro-system shell commands and python first. Only use the `linux` command (LKL: a real Alpine Linux 3.25 VM with Linux 7.3.9, BusyBox, apk, network access and x86 binary support, lazy-loaded in v86 with hibernate snapshots) when the task genuinely requires Alpine/Linux tools, VM network access, or Linux binaries that the micro shell/python cannot handle; do not call it for ordinary file/text work. " +
 		"Accepts cmdline, cmd, or command for the command line; timeout_ms, timeoutSeconds or timeout_seconds for the per-command timeout (default 120000ms, max 600000ms); a timeout names the limit in the error. The working directory starts at /workspace and persists per session."
 }
 func (t *ShellTool) Parameters() json.RawMessage { return t.parameters }
